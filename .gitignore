@@ -1,0 +1,7 @@
+/target
+
+# Local runtime data
+*.redb
+
+# BPF build outputs
+*.bpf.o
