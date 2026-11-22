@@ -22,7 +22,7 @@ Pre-alpha. **Nothing in this repository blocks anything yet.**
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
-| BPF engine | Started. The first program, a `socket_create` guard that audits or denies per address family, is verified in a lab experiment scoped to its own process: at T1 and T1b on Linux 7.3.5, and at T1b on Ubuntu 24.04 without the BPF LSM active (where T1 attaches but never fires). Not yet wired into the agent |
+| BPF engine | In progress. Guard programs on `socket_create`, `userns_create` and `kernel_module_request`, each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified in the lab on Linux 7.3.5: all three hooks audit, deny and respect their scope at T1 and at T1b, the self-test passes, and selection picks T1 there. `socket_create` at T1b is also verified on Ubuntu 24.04 without the BPF LSM active; the other two hooks there are next. Not yet wired into the agent |
 | Shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
@@ -48,8 +48,10 @@ Building the BPF programs needs clang, libelf, zlib and pkg-config. The
 compiled programs use CO-RE, so they run on kernels other than the one
 `vmlinux.h` was generated from (`scripts/gen-vmlinux.sh`).
 
-The lab experiment loads the `socket_create` guard and checks that it audits
-and denies. It needs root, and it only ever affects its own process:
+The lab experiment forces every hook at every tier and checks that it passes
+the self-test, audits, denies and respects its scope. It then runs the
+engine's automatic tier selection. It needs root and only ever affects its own
+process and its direct children:
 
 ```sh
 cargo build -p speculor-bpf --example lab
