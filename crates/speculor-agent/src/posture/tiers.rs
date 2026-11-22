@@ -145,7 +145,7 @@ fn t1(i: &Inputs<'_>) -> TierStatus {
         Some(_) if built == Some(true) => status(
             Tier::T1,
             NeedsReboot,
-            "kernel supports the BPF LSM but bpf is not in the active list",
+            "kernel supports the BPF LSM but bpf is not in the active list; LSM programs attach and never fire until it is",
         ),
         Some(_) => status(
             Tier::T1,
@@ -182,7 +182,7 @@ fn t1b(i: &Inputs<'_>) -> TierStatus {
         Some(true) => status(
             Tier::T1b,
             Unverified,
-            "prerequisites present; fmod_ret on security_* must still be proven in the lab",
+            "prerequisites present; proven for socket_create in the lab, other hooks pending; the engine confirms it on this host with a self-test",
         ),
     }
 }

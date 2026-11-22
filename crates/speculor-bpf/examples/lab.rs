@@ -78,7 +78,6 @@ fn run(attach: Attach) -> Outcome {
         }
     };
     let me = std::process::id();
-    let mut passed = 0;
     let mut failed = 0;
     let mut check = |name: &str, ok: bool, detail: String| {
         let mark = if ok { "PASS" } else { "FAIL" };
@@ -87,9 +86,7 @@ fn run(attach: Attach) -> Outcome {
         if !detail.is_empty() {
             println!("    {detail}");
         }
-        if ok {
-            passed += 1;
-        } else {
+        if !ok {
             failed += 1;
         }
     };
@@ -165,10 +162,12 @@ fn run(attach: Attach) -> Outcome {
         String::new(),
     );
 
-    if failed == 0 {
-        Outcome::Works
-    } else if !fired && passed <= 2 {
+    // A program that never fired makes the scope checks pass trivially, so
+    // "never fired" wins over any pass count.
+    if !fired {
         Outcome::AttachedButSilent
+    } else if failed == 0 {
+        Outcome::Works
     } else {
         Outcome::Partial
     }
