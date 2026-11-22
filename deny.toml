@@ -20,6 +20,11 @@ allow = [
 ]
 confidence-threshold = 0.93
 
+# Workspace crates are unpublished and carry no license while licensing is
+# deferred (docs/adr/0002-licensing.md). Only dependencies are checked.
+[licenses.private]
+ignore = true
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

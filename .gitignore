@@ -5,3 +5,6 @@
 
 # BPF build outputs
 *.bpf.o
+
+# Private project journal (never committed)
+/Speculor-Historico.md

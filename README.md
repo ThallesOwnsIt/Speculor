@@ -2,23 +2,27 @@
 
 > Patch when you can. Speculor until then.
 
-Speculor is an open-source agent for Linux servers. It shields hosts from
-actively exploited vulnerabilities during the window before a fix is
-*running*, and indefinitely on systems that will never be patched.
+Speculor is an agent for Linux servers that blocks malicious activity. It
+covers two things:
 
-Shields are signed, declarative policies. A small, fixed set of BPF-LSM
-programs enforces them. Each shield is scoped to one vulnerable component and
-retires itself once the host is no longer vulnerable.
+- exploitation of known flaws, from disclosure until a fix is *running*, and
+  indefinitely on systems that will never be patched;
+- the post-exploitation techniques that unknown flaws converge on.
+
+Protection comes as shields: signed, declarative policies enforced by a small,
+fixed set of BPF programs. Each shield is scoped to what it protects. A shield
+that targets a specific flaw retires itself once the host is no longer
+vulnerable.
 
 ## Status
 
-Pre-alpha. **Nothing in this repository enforces anything yet.**
+Pre-alpha. **Nothing in this repository blocks anything yet.**
 
 | Component | State |
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture` (host exposure report, no BPF required) | Not started. Next milestone |
-| BPF-LSM engine, shield format, lifecycle | Not started |
+| BPF engine, shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
 A component is listed as working only when a test exercises it on a real
@@ -47,11 +51,10 @@ docs/adr               architecture decision records
 ## Decisions
 
 - [0001 Fresh workspace, selective port from the legacy repository](docs/adr/0001-fresh-workspace-selective-port.md)
-- [0002 Licensing](docs/adr/0002-licensing.md)
+- [0002 Licensing (deferred)](docs/adr/0002-licensing.md)
 - [0003 Enforcement model](docs/adr/0003-enforcement-model.md)
 
 ## License
 
-The Rust code is Apache-2.0 ([LICENSE](LICENSE)). BPF programs, once added,
-will be `GPL-2.0 OR BSD-2-Clause`, and the fleet server will be AGPL-3.0. See
+Proprietary. All rights reserved. The licensing model is under evaluation; see
 [ADR 0002](docs/adr/0002-licensing.md).
