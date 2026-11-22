@@ -1,7 +1,7 @@
 //! Kernel module inventory: loaded, built in, loadable, or blocked by modprobe
 //! configuration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -26,7 +26,9 @@ pub enum ModuleState {
     Loadable,
     /// `install <module> /bin/false` (or `true`): every load is refused.
     Blocked,
-    /// `blacklist <module>`: alias-based autoload is refused.
+    /// Autoload is refused: `blacklist <module>`, or every alias the kernel
+    /// would request is redirected in modprobe configuration (Ubuntu's
+    /// `alias net-pf-3 off` style).
     AutoloadBlocked,
     /// Not present for this kernel.
     Absent,
@@ -47,7 +49,7 @@ impl ModuleState {
             ModuleState::Builtin => "built in",
             ModuleState::Loadable => "loadable on demand",
             ModuleState::Blocked => "blocked (install override)",
-            ModuleState::AutoloadBlocked => "autoload blocked (blacklist)",
+            ModuleState::AutoloadBlocked => "autoload blocked (blacklist or alias override)",
             ModuleState::Absent => "absent",
         }
     }
@@ -62,6 +64,11 @@ pub struct Inventory {
     pub loaded: HashSet<String>,
     pub blocked: HashSet<String>,
     pub blacklisted: HashSet<String>,
+    /// Module → its own aliases, from `modules.alias`.
+    pub module_aliases: HashMap<String, Vec<String>>,
+    /// Alias → target, from modprobe configuration. libkmod resolves these
+    /// before `modules.alias`, so they override a module's own aliases.
+    pub config_aliases: HashMap<String, String>,
     pub modules_disabled: bool,
 }
 
@@ -85,6 +92,12 @@ impl Inventory {
             ),
             None => (None, HashSet::new()),
         };
+        let module_aliases = dir
+            .as_ref()
+            .map(|d| {
+                parse_modules_alias(&root.read(&format!("{d}/modules.alias")).unwrap_or_default())
+            })
+            .unwrap_or_default();
 
         let loaded = root
             .read("proc/modules")
@@ -98,6 +111,7 @@ impl Inventory {
             available,
             builtin,
             loaded,
+            module_aliases,
             modules_disabled: root.sysctl("kernel.modules_disabled").as_deref() == Some("1"),
             ..Self::default()
         };
@@ -124,8 +138,30 @@ impl Inventory {
                 (Some("blacklist"), Some(module), _) => {
                     self.blacklisted.insert(normalize(module));
                 }
+                (Some("alias"), Some(alias), Some(target)) => {
+                    self.config_aliases
+                        .insert(normalize(alias), normalize(target));
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Autoload goes through a module's aliases (`net-pf-38`, `algif-aead`…).
+    /// It is blocked when the module is blacklisted, or when every one of its
+    /// aliases is redirected elsewhere by configuration. A module whose
+    /// aliases are unknown is assumed loadable.
+    fn autoload_blocked(&self, module: &str) -> bool {
+        if self.blacklisted.contains(module) {
+            return true;
+        }
+        match self.module_aliases.get(module) {
+            Some(aliases) if !aliases.is_empty() => aliases.iter().all(|a| {
+                self.config_aliases
+                    .get(a)
+                    .is_some_and(|target| target != module)
+            }),
+            _ => false,
         }
     }
 
@@ -143,7 +179,7 @@ impl Inventory {
         }
         Some(if self.blocked.contains(&m) || self.modules_disabled {
             ModuleState::Blocked
-        } else if self.blacklisted.contains(&m) {
+        } else if self.autoload_blocked(&m) {
             ModuleState::AutoloadBlocked
         } else {
             ModuleState::Loadable
@@ -163,7 +199,24 @@ fn names_from_index(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// The kernel treats `-` and `_` in module names as equivalent.
+/// `alias <alias> <module>` lines from `modules.alias`, grouped by module.
+fn parse_modules_alias(text: &str) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if let (Some("alias"), Some(alias), Some(module)) =
+            (words.next(), words.next(), words.next())
+        {
+            map.entry(normalize(module))
+                .or_default()
+                .push(normalize(alias));
+        }
+    }
+    map
+}
+
+/// The kernel treats `-` and `_` in module names as equivalent; libkmod
+/// normalizes aliases the same way.
 pub fn normalize(name: &str) -> String {
     name.replace('-', "_")
 }
@@ -293,5 +346,46 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(names, expected);
+    }
+
+    fn with_aliases(conf: &str) -> Inventory {
+        let f = FakeRoot::new()
+            .file(
+                &format!("lib/modules/{REL}/modules.dep"),
+                "kernel/net/ax25/ax25.ko.zst:\nkernel/net/sctp/sctp.ko.zst:\nkernel/net/rose/rose.ko.zst:\n",
+            )
+            .file(
+                &format!("lib/modules/{REL}/modules.alias"),
+                "alias net-pf-3 ax25\nalias net-pf-2-proto-132 sctp\nalias net-pf-10-proto-132 sctp\n",
+            )
+            .file("etc/modprobe.d/blacklist-rare-network.conf", conf);
+        Inventory::load(&f.root(), REL)
+    }
+
+    /// Ubuntu disables rare protocols with `alias net-pf-N off`.
+    #[test]
+    fn alias_override_blocks_autoload() {
+        let inv = with_aliases("# ax25\nalias net-pf-3 off\n");
+        assert_eq!(inv.state("ax25"), Some(ModuleState::AutoloadBlocked));
+    }
+
+    #[test]
+    fn partial_alias_override_keeps_module_loadable() {
+        let inv = with_aliases("alias net-pf-2-proto-132 off\n");
+        assert_eq!(inv.state("sctp"), Some(ModuleState::Loadable));
+        let inv = with_aliases("alias net_pf_2_proto_132 off\nalias net-pf-10-proto-132 off\n");
+        assert_eq!(inv.state("sctp"), Some(ModuleState::AutoloadBlocked));
+    }
+
+    #[test]
+    fn module_without_known_aliases_is_assumed_loadable() {
+        let inv = with_aliases("alias net-pf-11 off\n");
+        assert_eq!(inv.state("rose"), Some(ModuleState::Loadable));
+    }
+
+    #[test]
+    fn alias_pointing_back_to_the_module_does_not_block() {
+        let inv = with_aliases("alias net-pf-3 ax25\n");
+        assert_eq!(inv.state("ax25"), Some(ModuleState::Loadable));
     }
 }

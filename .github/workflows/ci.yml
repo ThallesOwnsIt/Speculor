@@ -27,6 +27,8 @@ jobs:
       - name: Posture of the runner (real kernel, as root)
         run: |
           cargo build --locked -p speculor-agent
+          echo "--- modprobe rules shipped by the image (install/blacklist/alias)"
+          grep -rhE '^\s*(install|blacklist|alias)\s' /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d 2>/dev/null | sort -u || true
           sudo ./target/debug/speculor posture
           sudo ./target/debug/speculor posture --json > posture-runner.json
       - name: Keep runner posture
