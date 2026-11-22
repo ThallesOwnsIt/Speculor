@@ -22,7 +22,7 @@ Pre-alpha. **Nothing in this repository blocks anything yet.**
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
-| BPF engine | Started. The first program (`socket_create` guard, at T1 and experimentally at T1b) builds, and a lab experiment exercises it. Not yet verified on a kernel |
+| BPF engine | Started. The first program, a `socket_create` guard that audits or denies per address family, is verified on a real kernel (Linux 7.3.5) at T1 and at T1b, in a lab experiment scoped to its own process. Not yet wired into the agent |
 | Shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
