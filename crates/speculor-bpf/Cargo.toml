@@ -1,0 +1,19 @@
+[package]
+name = "speculor-bpf"
+description = "BPF programs of the Speculor agent and their userspace loader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libbpf-rs = "0.27"
+
+[build-dependencies]
+libbpf-cargo = "0.27"
+
+[dev-dependencies]
+socket2 = "0.6"
+
+[lints]
+workspace = true

@@ -135,7 +135,12 @@ pub fn text(r: &Report, color: bool) -> String {
         .map(|f| f.title.as_str())
         .collect();
     if !ok.is_empty() {
-        let _ = writeln!(out, "  {} {}", p.paint("32", "ok:"), ok.join("; "));
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            p.paint("32", "checked, not exposed:"),
+            ok.join("; ")
+        );
     }
 
     let _ = writeln!(out, "\n{}", p.header("EXPOSED SERVICES"));

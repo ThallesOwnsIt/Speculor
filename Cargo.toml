@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/speculor-agent", "crates/speculor-core"]
+members = ["crates/speculor-agent", "crates/speculor-bpf", "crates/speculor-core"]
 
 [workspace.package]
 version = "0.0.1"

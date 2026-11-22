@@ -22,7 +22,8 @@ Pre-alpha. **Nothing in this repository blocks anything yet.**
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
-| BPF engine, shield format, lifecycle | Not started |
+| BPF engine | Started. The first program (`socket_create` guard, at T1 and experimentally at T1b) builds, and a lab experiment exercises it. Not yet verified on a kernel |
+| Shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
 A component is listed as working only when a test exercises it on a real
@@ -43,15 +44,26 @@ cargo run -p speculor-agent -- posture --json   # machine-readable
 `posture` changes nothing on the host. Run it as root for complete results;
 without root, other users' processes are invisible.
 
-BPF work will also need clang, bpftool, and a kernel with BTF and the BPF LSM
-active. To check for the BPF LSM, look for `bpf` in `/sys/kernel/security/lsm`.
+Building the BPF programs needs clang, libelf, zlib and pkg-config. The
+compiled programs use CO-RE, so they run on kernels other than the one
+`vmlinux.h` was generated from (`scripts/gen-vmlinux.sh`).
+
+The lab experiment loads the `socket_create` guard and checks that it audits
+and denies. It needs root, and it only ever affects its own process:
+
+```sh
+cargo build -p speculor-bpf --example lab
+sudo ./target/debug/examples/lab
+```
 
 ## Layout
 
 ```
 crates/speculor-agent  the agent and the `speculor` CLI (posture so far)
+crates/speculor-bpf    BPF programs (C, CO-RE) and their loader
 crates/speculor-core   shared userspace plumbing
 docs/adr               architecture decision records
+scripts                developer tooling (vmlinux.h generation)
 ```
 
 ## Decisions
