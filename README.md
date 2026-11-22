@@ -21,7 +21,7 @@ Pre-alpha. **Nothing in this repository blocks anything yet.**
 | Component | State |
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
-| `speculor posture` (host exposure report, no BPF required) | Not started. Next milestone |
+| `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
 | BPF engine, shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
@@ -36,7 +36,12 @@ rustup installs automatically.
 
 ```sh
 cargo test --workspace
+cargo run -p speculor-agent -- posture          # human-readable
+cargo run -p speculor-agent -- posture --json   # machine-readable
 ```
+
+`posture` changes nothing on the host. Run it as root for complete results;
+without root, other users' processes are invisible.
 
 BPF work will also need clang, bpftool, and a kernel with BTF and the BPF LSM
 active. To check for the BPF LSM, look for `bpf` in `/sys/kernel/security/lsm`.
@@ -44,6 +49,7 @@ active. To check for the BPF LSM, look for `bpf` in `/sys/kernel/security/lsm`.
 ## Layout
 
 ```
+crates/speculor-agent  the agent and the `speculor` CLI (posture so far)
 crates/speculor-core   shared userspace plumbing
 docs/adr               architecture decision records
 ```
