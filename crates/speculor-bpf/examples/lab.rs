@@ -191,7 +191,8 @@ fn check_identity(check: &mut impl FnMut(&str, bool, String), e: &SocketEvent) {
                     if user_dev == meta.dev() {
                         ""
                     } else {
-                        " (device differs: see note)"
+                        "\n    device differs: the filesystem reports a per-subvolume device to stat \
+                         (btrfs), so (device, inode) is not a safe identity here; see ADR 0003"
                     }
                 ),
             );
