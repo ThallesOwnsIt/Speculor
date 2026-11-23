@@ -8,3 +8,6 @@
 
 # Private project journal (never committed)
 /Speculor-Historico.md
+
+# Design decisions (ADRs): kept locally, never committed
+/docs/

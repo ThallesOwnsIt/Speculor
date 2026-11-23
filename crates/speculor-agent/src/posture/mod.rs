@@ -11,6 +11,7 @@ pub mod render;
 pub mod surface;
 pub mod sysroot;
 pub mod tiers;
+pub mod verify;
 
 use serde::Serialize;
 
@@ -32,6 +33,18 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub exposed_services: Vec<Listener>,
     pub limitations: Vec<String>,
+    /// Live per-hook results from `posture --verify`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<verify::Verification>,
+}
+
+impl Report {
+    /// Adds live verification results and corrects the tier table with them.
+    pub fn attach_verification(&mut self, v: verify::Verification) {
+        verify::apply(&mut self.enforcement.tiers, &v);
+        self.enforcement.best_verified = tiers::best_verified(&self.enforcement.tiers);
+        self.verification = Some(v);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -157,6 +170,7 @@ pub fn collect(root: &SysRoot) -> Report {
         findings,
         exposed_services,
         limitations,
+        verification: None,
     }
 }
 
@@ -231,7 +245,7 @@ mod tests {
             .sysctl("user.max_user_namespaces", "63000")
             .sysctl("kernel.unprivileged_bpf_disabled", "2");
 
-        let report = collect(&fake.root());
+        let mut report = collect(&fake.root());
         assert!(report.privileged);
         assert_eq!(report.host.hostname.as_deref(), Some("web-01"));
         assert_eq!(report.host.distro.id.as_deref(), Some("ubuntu"));
@@ -272,6 +286,39 @@ mod tests {
             text.contains("lsm=lockdown,landlock,yama,apparmor,bpf"),
             "{text}"
         );
+        assert!(text.contains("(inferred; run `posture --verify`"), "{text}");
+
+        // What `--verify` measured on the Ubuntu 24.04 runner: T1 silent,
+        // T1b works, for every hook.
+        use speculor_bpf::guard::{self, Hook, ProbeOutcome, Selection};
+        let mut selection = Selection {
+            chosen: vec![],
+            probes: vec![],
+        };
+        for hook in Hook::ALL {
+            selection
+                .probes
+                .push((hook, guard::Tier::T1, ProbeOutcome::Silent));
+            selection
+                .probes
+                .push((hook, guard::Tier::T1b, ProbeOutcome::Works));
+            selection.chosen.push((hook, guard::Tier::T1b));
+        }
+        report.attach_verification(verify::from_selection(&selection));
+        assert_eq!(report.enforcement.best_verified, Tier::T1b);
+
+        let text = render::text(&report, false);
+        assert!(
+            text.contains("Best verified tier: T1b (confirmed live)"),
+            "{text}"
+        );
+        assert!(text.contains("LIVE VERIFICATION"), "{text}");
+        assert!(
+            text.contains("userns_create          T1b   T1: attached but never fired; T1b: works"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["verification"]["hooks"][2]["selected"], "T1b");
     }
 
     #[test]

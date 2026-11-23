@@ -111,9 +111,38 @@ pub fn text(r: &Report, color: bool) -> String {
     }
     let _ = writeln!(
         out,
-        "  Best verified tier: {}",
-        p.header(r.enforcement.best_verified.label())
+        "  Best verified tier: {}{}",
+        p.header(r.enforcement.best_verified.label()),
+        if r.verification.is_some() {
+            " (confirmed live)"
+        } else {
+            " (inferred; run `posture --verify` as root to confirm)"
+        }
     );
+
+    if let Some(v) = &r.verification {
+        let _ = writeln!(out, "\n{}", p.header("LIVE VERIFICATION"));
+        for h in &v.hooks {
+            let selected = h.selected.map(|t| t.label()).unwrap_or("none");
+            let trail: Vec<String> = h
+                .probes
+                .iter()
+                .map(|probe| {
+                    let mut s = format!("{}: {}", probe.tier.label(), probe.outcome.label());
+                    if let Some(d) = &probe.detail {
+                        let _ = write!(s, " ({d})");
+                    }
+                    s
+                })
+                .collect();
+            let selected = if h.selected.is_some() {
+                p.paint("32", &format!("{selected:<5}"))
+            } else {
+                p.paint("1;31", &format!("{selected:<5}"))
+            };
+            let _ = writeln!(out, "  {:<22} {selected} {}", h.hook, trail.join("; "));
+        }
+    }
 
     let count = |s: Status| r.findings.iter().filter(|f| f.status == s).count();
     let _ = writeln!(

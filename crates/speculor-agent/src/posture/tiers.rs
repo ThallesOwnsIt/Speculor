@@ -61,6 +61,9 @@ pub struct TierStatus {
     pub tier: Tier,
     pub availability: Availability,
     pub detail: String,
+    /// Confirmed by loading programs and running the canary self-test on
+    /// this host (`posture --verify`), not just inferred from kernel facts.
+    pub verified: bool,
 }
 
 /// Facts the tier decision depends on.
@@ -78,11 +81,12 @@ pub fn evaluate(i: &Inputs<'_>) -> Vec<TierStatus> {
     vec![t1(i), t1b(i), t2(i), t3()]
 }
 
-/// Strongest tier that is available and proven. T1b never counts until verified.
+/// Strongest tier that is available and proven. T1b counts only once a live
+/// self-test on this host has confirmed it.
 pub fn best_verified(tiers: &[TierStatus]) -> Tier {
     tiers
         .iter()
-        .find(|t| t.tier != Tier::T1b && t.availability == Availability::Available)
+        .find(|t| t.availability == Availability::Available && (t.tier != Tier::T1b || t.verified))
         .map(|t| t.tier)
         .unwrap_or(Tier::T3)
 }
@@ -92,6 +96,7 @@ fn status(tier: Tier, availability: Availability, detail: impl Into<String>) -> 
         tier,
         availability,
         detail: detail.into(),
+        verified: false,
     }
 }
 
@@ -182,7 +187,7 @@ fn t1b(i: &Inputs<'_>) -> TierStatus {
         Some(true) => status(
             Tier::T1b,
             Unverified,
-            "prerequisites present; proven for socket_create in the lab, other hooks pending; the engine confirms it on this host with a self-test",
+            "prerequisites present; proven in the lab for all three guard hooks; `posture --verify` confirms it on this host",
         ),
     }
 }

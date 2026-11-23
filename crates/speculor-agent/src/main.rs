@@ -25,6 +25,10 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+        /// Confirm each hook live: briefly load every guard program and run
+        /// its canary self-test. Needs root; changes no verdict.
+        #[arg(long)]
+        verify: bool,
         /// Inspect another filesystem root (testing only).
         #[arg(long, default_value = "/", hide = true)]
         root: PathBuf,
@@ -34,8 +38,17 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Posture { json, root } => {
-            let report = posture::collect(&SysRoot::at(root));
+        Command::Posture { json, verify, root } => {
+            let mut report = posture::collect(&SysRoot::at(root));
+            if verify {
+                if !report.privileged {
+                    eprintln!(
+                        "speculor: --verify needs root: it loads BPF programs to test each hook"
+                    );
+                    return ExitCode::from(2);
+                }
+                report.attach_verification(posture::verify::run());
+            }
             let output = if json {
                 match serde_json::to_string_pretty(&report) {
                     Ok(s) => s + "\n",

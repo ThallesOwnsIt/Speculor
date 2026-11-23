@@ -28,13 +28,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
-      - name: Posture of the runner (real kernel, as root)
+      - name: Posture of the runner (real kernel, as root, verified live)
         run: |
           cargo build --locked -p speculor-agent
           echo "--- modprobe rules shipped by the image (install/blacklist/alias)"
           grep -rhE '^\s*(install|blacklist|alias)\s' /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d 2>/dev/null | sort -u || true
-          sudo ./target/debug/speculor posture
-          sudo ./target/debug/speculor posture --json > posture-runner.json
+          sudo ./target/debug/speculor posture --verify
+          sudo ./target/debug/speculor posture --verify --json > posture-runner.json
       - name: BPF lab on the runner (real kernel, as root)
         run: |
           cargo build --locked -p speculor-bpf --example lab
