@@ -17,6 +17,7 @@ use libbpf_rs::btf::{Btf, BtfKind, BtfType};
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
 use libbpf_rs::{Link, MapCore, MapFlags, OpenObject, RingBuffer, RingBufferBuilder};
 
+use crate::identity;
 use crate::skel::guard::{GuardSkel, GuardSkelBuilder};
 
 pub const AF_INET: u32 = 2;
@@ -33,7 +34,7 @@ pub const MODULE_NAME_LEN: usize = 56;
 pub const CANARY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Size of `struct guard_event` in `guard.bpf.c`.
-const EVENT_SIZE: usize = 112;
+const EVENT_SIZE: usize = 144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Hook {
@@ -144,9 +145,20 @@ pub struct GuardEvent {
     pub sock_type: i32,
     pub protocol: i32,
     /// Device of the executable's superblock, kernel encoding. Not a safe
-    /// identity on btrfs (ADR 0003, Identity).
+    /// identity on btrfs; use [`GuardEvent::exe_key`] (ADR 0004).
     pub exe_dev: u32,
     pub exe_ino: u64,
+    /// Inode generation of the executable.
+    pub exe_gen: u32,
+    /// Device `stat(2)` reports for the executable, kernel encoding; the
+    /// btrfs subvolume device on btrfs. 0 when unknown.
+    pub exe_stat_dev: u32,
+    /// Filesystem magic of the executable's superblock.
+    pub fs_magic: u64,
+    /// cgroup v2 id of the process.
+    pub cgroup_id: u64,
+    /// Effective uid of the process.
+    pub euid: u32,
     /// Process name, for display only: any process can set it.
     pub comm: String,
     /// `kernel_module_request` only: the requested module name.
@@ -154,6 +166,19 @@ pub struct GuardEvent {
 }
 
 impl GuardEvent {
+    /// The executable key of ADR 0004, or `None` when the executable is on a
+    /// filesystem that is not eligible or its subvolume could not be resolved.
+    pub fn exe_key(&self) -> Option<identity::ExeKey> {
+        if !identity::eligible_fs(self.fs_magic) || self.exe_stat_dev == 0 {
+            return None;
+        }
+        Some(identity::ExeKey {
+            dev: kernel_dev_to_user(self.exe_stat_dev),
+            ino: self.exe_ino,
+            generation: self.exe_gen,
+        })
+    }
+
     /// Decodes `struct guard_event` (see `guard.bpf.c`) without unsafe casts.
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.len() < EVENT_SIZE {
@@ -163,6 +188,11 @@ impl GuardEvent {
             |o: usize| u32::from_ne_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
         let i32_at =
             |o: usize| i32::from_ne_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+        let u64_at = |o: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&data[o..o + 8]);
+            u64::from_ne_bytes(b)
+        };
         let mut ino = [0u8; 8];
         ino.copy_from_slice(&data[0..8]);
         let kind = match data[20] {
@@ -185,6 +215,11 @@ impl GuardEvent {
             protocol: i32_at(36),
             comm: c_string(&data[40..56]),
             module: c_string(&data[56..112]),
+            cgroup_id: u64_at(112),
+            fs_magic: u64_at(120),
+            exe_gen: u32_at(128),
+            exe_stat_dev: u32_at(132),
+            euid: u32_at(136),
         })
     }
 }
@@ -351,6 +386,17 @@ impl Guard {
             .maps
             .guard_scope
             .update(&0u32.to_ne_bytes(), &value, MapFlags::ANY)
+    }
+
+    /// Makes every hook report a canary event for `tgid` and its direct
+    /// children, whatever the policy. [`Guard::poll_events`] returns them.
+    /// Verdicts are never affected.
+    pub fn arm_canary(&self, tgid: u32) -> libbpf_rs::Result<()> {
+        self.write_scope(self.target_tgid, tgid)
+    }
+
+    pub fn disarm_canary(&self) -> libbpf_rs::Result<()> {
+        self.write_scope(self.target_tgid, 0)
     }
 
     /// Limits every rule to one process and its direct children (0 = all).

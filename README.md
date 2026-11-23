@@ -22,7 +22,7 @@ Pre-alpha. **Nothing in this repository blocks anything yet.**
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. With `--verify` (root), it confirms the tier of each guard hook live through the engine's self-test instead of inferring it. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
-| BPF engine | In progress. Guard programs on `socket_create`, `userns_create` and `kernel_module_request`, each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified by the lab, which passes the self-test, audits, denies and respects scope at every working tier, on: Linux 7.3.5 (T1 and T1b); Ubuntu 24.04 without the BPF LSM active (T1b); and in VMs on upstream 5.15, 6.1, 6.6 and 6.12 (T1b without the BPF LSM, T1 once `bpf` is in `lsm=`). On 5.15, `userns_create` does not exist and is skipped. Exposed through `posture --verify`; no daemon yet |
+| BPF engine | In progress. Guard programs on `socket_create`, `userns_create` and `kernel_module_request`, each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified by the lab, which passes the self-test, audits, denies and respects scope at every working tier, on: Linux 7.3.5 (T1 and T1b); Ubuntu 24.04 without the BPF LSM active (T1b); and in VMs on upstream 5.15, 6.1, 6.6 and 6.12 (T1b without the BPF LSM, T1 once `bpf` is in `lsm=`). On 5.15, `userns_create` does not exist and is skipped. Events carry the identity facts allowlists will use: the executable key (stat device, inode, generation), the effective uid and the cgroup id. Their kernel and userspace values are verified to agree on 5.15 to 7.3, on btrfs (including colliding inodes across subvolumes) and ext4. Exposed through `posture --verify`; no allowlist or daemon yet |
 | Shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
@@ -68,6 +68,7 @@ mainline archive the first time:
 scripts/vm-lab.sh            # the host kernel
 scripts/vm-lab.sh v6.1.100   # an upstream 6.1 kernel
 scripts/vm-lab.sh v6.6.30 "lsm=lockdown,capability,landlock,yama,apparmor,bpf"
+scripts/vm-identity.sh       # identity facts, kernel vs userspace
 ```
 
 ## Layout

@@ -30,6 +30,7 @@
 #define EPERM 1
 #define MAX_FAMILY 64
 #define MODULE_NAME_LEN 56
+#define BTRFS_SUPER_MAGIC 0x9123683E
 
 enum guard_action {
 	GA_NONE = 0,
@@ -75,9 +76,18 @@ struct guard_event {
 	__s32 protocol;
 	char comm[16];
 	char name[MODULE_NAME_LEN];
+	/* Identity facts (ADR 0004). */
+	__u64 cgroup_id;
+	__u64 fs_magic;
+	__u32 exe_gen;
+	/* Device stat(2) reports for the executable: the btrfs subvolume's
+	 * anonymous device on btrfs, the superblock's elsewhere. 0 = unknown. */
+	__u32 exe_stat_dev;
+	__u32 euid;
+	__u32 reserved2;
 };
 
-_Static_assert(sizeof(struct guard_event) == 112, "struct guard_event layout changed");
+_Static_assert(sizeof(struct guard_event) == 144, "struct guard_event layout changed");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -157,12 +167,32 @@ static __always_inline int in_scope(const struct caller *c)
 	return !c->target_tgid || caller_is(c, c->target_tgid);
 }
 
+/*
+ * The device stat(2) reports for an inode. btrfs reports a per-subvolume
+ * anonymous device; inode numbers repeat across subvolumes of one
+ * superblock, so the superblock device alone is not an identity (ADR 0004).
+ * btrfs may be built in or a module: CO-RE resolves btrfs_inode in either
+ * BTF, and if btrfs is not loaded the identity is reported as unknown.
+ */
+static __always_inline __u32 exe_stat_dev(struct inode *exe, __u32 sb_dev, __u64 magic)
+{
+	struct btrfs_inode *bi;
+
+	if (magic != BTRFS_SUPER_MAGIC)
+		return sb_dev;
+	if (!bpf_core_type_exists(struct btrfs_inode))
+		return 0;
+	bi = (struct btrfs_inode *)((char *)exe - bpf_core_field_offset(struct btrfs_inode, vfs_inode));
+	return BPF_CORE_READ(bi, root, anon_dev);
+}
+
 /* Reserves and pre-fills an event; the caller adds hook details and submits. */
 static __always_inline struct guard_event *event_start(const struct caller *c, __u8 kind,
 							__u8 hook, __u8 tier)
 {
 	struct guard_event *e = bpf_ringbuf_reserve(&guard_events, sizeof(*e), 0);
 	struct task_struct *task;
+	struct super_block *sb;
 	struct inode *exe;
 	__u32 zero = 0;
 
@@ -176,8 +206,14 @@ static __always_inline struct guard_event *event_start(const struct caller *c, _
 	__builtin_memset(e, 0, sizeof(*e));
 	task = (struct task_struct *)bpf_get_current_task();
 	exe = BPF_CORE_READ(task, mm, exe_file, f_inode);
+	sb = BPF_CORE_READ(exe, i_sb);
 	e->exe_ino = BPF_CORE_READ(exe, i_ino);
-	e->exe_dev = BPF_CORE_READ(exe, i_sb, s_dev);
+	e->exe_dev = BPF_CORE_READ(sb, s_dev);
+	e->exe_gen = BPF_CORE_READ(exe, i_generation);
+	e->fs_magic = BPF_CORE_READ(sb, s_magic);
+	e->exe_stat_dev = exe_stat_dev(exe, e->exe_dev, e->fs_magic);
+	e->euid = BPF_CORE_READ(task, cred, euid.val);
+	e->cgroup_id = bpf_get_current_cgroup_id();
 	e->tgid = c->tgid;
 	e->uid = (__u32)bpf_get_current_uid_gid();
 	e->kind = kind;
