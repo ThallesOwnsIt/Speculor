@@ -22,7 +22,7 @@ Pre-alpha. **Nothing in this repository blocks anything yet.**
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. With `--verify` (root), it confirms the tier of each guard hook live through the engine's self-test instead of inferring it. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
-| BPF engine | In progress. Guard programs on `socket_create`, `userns_create` and `kernel_module_request`, each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified in the lab on Linux 7.3.5: all three hooks audit, deny and respect their scope at T1 and at T1b, the self-test passes, and selection picks T1 there. `socket_create` at T1b is also verified on Ubuntu 24.04 without the BPF LSM active; the other two hooks there are next. Not yet wired into the agent |
+| BPF engine | In progress. Guard programs on `socket_create`, `userns_create` and `kernel_module_request`, each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified by the lab, which passes the self-test, audits, denies and respects scope at every working tier, on: Linux 7.3.5 (T1 and T1b); Ubuntu 24.04 without the BPF LSM active (T1b); and in VMs on upstream 5.15, 6.1, 6.6 and 6.12 (T1b without the BPF LSM, T1 once `bpf` is in `lsm=`). On 5.15, `userns_create` does not exist and is skipped. Exposed through `posture --verify`; no daemon yet |
 | Shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
@@ -58,6 +58,16 @@ process and its direct children:
 ```sh
 cargo build -p speculor-bpf --example lab
 sudo ./target/debug/examples/lab
+```
+
+To run it on other kernels without root on the host, use a VM (needs qemu,
+virtme-ng and `/dev/kvm`). Upstream kernels are downloaded from the Ubuntu
+mainline archive the first time:
+
+```sh
+scripts/vm-lab.sh            # the host kernel
+scripts/vm-lab.sh v6.1.100   # an upstream 6.1 kernel
+scripts/vm-lab.sh v6.6.30 "lsm=lockdown,capability,landlock,yama,apparmor,bpf"
 ```
 
 ## Layout
