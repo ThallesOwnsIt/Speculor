@@ -21,7 +21,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const EXT4_SUPER_MAGIC: u64 = 0xEF53;
 pub const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
@@ -35,7 +35,7 @@ const FS_IOC_GETVERSION: libc::Ioctl = 0x8008_7601 as libc::Ioctl;
 
 /// Executable key: equal keys mean the same file, across subvolumes and
 /// over time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExeKey {
     /// `st_dev` encoding (what `stat(2)` reports).
     pub dev: u64,
@@ -81,6 +81,9 @@ pub enum KeyError {
         fs: &'static str,
         magic: u64,
     },
+    /// The file, or a directory above it, could be replaced by someone
+    /// other than root.
+    Untrusted(String),
     Io(io::Error),
 }
 
@@ -90,6 +93,7 @@ impl fmt::Display for KeyError {
             KeyError::NotEligible { fs, magic } => {
                 write!(f, "not eligible: {fs} (magic {magic:#x})")
             }
+            KeyError::Untrusted(why) => write!(f, "untrusted: {why}"),
             KeyError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -103,8 +107,136 @@ impl From<io::Error> for KeyError {
 
 /// Computes the key of the file at `path` as userspace sees it.
 pub fn key_of(path: &Path) -> Result<ExeKey, KeyError> {
-    let file = File::open(path)?;
-    let magic = fs_magic(&file)?;
+    key_of_file(&File::open(path)?)
+}
+
+/// Like [`key_of`], but only for files an unprivileged user cannot replace:
+/// the file and every directory above it must be owned by root and writable
+/// by nobody else. A root-owned sticky directory such as `/tmp` is accepted,
+/// because the sticky bit stops other users from replacing entries they do
+/// not own. This is how allowlisted paths are resolved, including after a
+/// package upgrade writes a new inode (ADR 0004).
+pub fn resolve_trusted(path: &Path) -> Result<ExeKey, KeyError> {
+    let canonical = std::fs::canonicalize(path)?;
+    let file = File::open(&canonical)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(KeyError::Untrusted(format!(
+            "{} is not a regular file",
+            canonical.display()
+        )));
+    }
+    check_owner_and_mode(&canonical, meta.uid(), meta.mode(), false)?;
+    for dir in canonical.ancestors().skip(1) {
+        let m = std::fs::metadata(dir)?;
+        check_owner_and_mode(dir, m.uid(), m.mode(), true)?;
+    }
+    key_of_file(&file)
+}
+
+fn check_owner_and_mode(path: &Path, uid: u32, mode: u32, is_dir: bool) -> Result<(), KeyError> {
+    if uid != 0 {
+        return Err(KeyError::Untrusted(format!(
+            "{} is owned by uid {uid}, not root",
+            path.display()
+        )));
+    }
+    let writable_by_others = mode & 0o022 != 0;
+    let sticky = mode & 0o1000 != 0;
+    if writable_by_others && !(is_dir && sticky) {
+        return Err(KeyError::Untrusted(format!(
+            "{} is writable by group or others (mode {:o})",
+            path.display(),
+            mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// Root of the cgroup v2 hierarchy.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// cgroup v2 id of a cgroup directory: the inode number cgroupfs reports,
+/// which is what `bpf_get_current_cgroup_id()` returns in the kernel.
+pub fn cgroup_id(dir: &Path) -> io::Result<u64> {
+    Ok(std::fs::metadata(dir)?.ino())
+}
+
+/// cgroup id of a cgroup directory a rule may trust as a service (ADR 0004):
+/// under the cgroup v2 root, outside `user.slice`, and owned by root all the
+/// way up. systemd hands delegated subtrees (user units, `Delegate=` services
+/// running as a user) to their owner, who could create a cgroup with any name
+/// there; requiring root ownership excludes them.
+pub fn trusted_cgroup_id(dir: &Path) -> io::Result<u64> {
+    let root = Path::new(CGROUP_ROOT);
+    let untrusted = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
+    if !dir.starts_with(root) || dir.components().any(|c| c.as_os_str() == "..") {
+        return Err(untrusted(format!(
+            "{} is not under {CGROUP_ROOT}",
+            dir.display()
+        )));
+    }
+    if dir.starts_with(root.join("user.slice")) {
+        return Err(untrusted(format!(
+            "{} is delegated to a user; use euid instead (ADR 0004)",
+            dir.display()
+        )));
+    }
+    for d in dir.ancestors().take_while(|d| d.starts_with(root)) {
+        let uid = std::fs::metadata(d)?.uid();
+        if uid != 0 {
+            return Err(untrusted(format!(
+                "{} is owned by uid {uid} (delegated), not root",
+                d.display()
+            )));
+        }
+    }
+    cgroup_id(dir)
+}
+
+/// cgroup directory of a running systemd unit, as systemd reports it.
+pub fn unit_cgroup(unit: &str) -> io::Result<PathBuf> {
+    let valid = !unit.is_empty()
+        && !unit.starts_with('-')
+        && unit != "."
+        && unit != ".."
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ":_.@-\\".contains(c));
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid unit name {unit:?}"),
+        ));
+    }
+    let out = std::process::Command::new("systemctl")
+        .args(["show", "--property=ControlGroup", "--value", "--", unit])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("systemctl: {e}")))?;
+    let cg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || cg.is_empty() || !cg.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no cgroup for {unit}; is it running?"),
+        ));
+    }
+    Ok(Path::new(CGROUP_ROOT).join(cg.trim_start_matches('/')))
+}
+
+/// cgroup id of a running system unit (`iwd.service`). The id changes when
+/// the unit restarts, so callers must re-resolve (see `allowlist`).
+pub fn unit_cgroup_id(unit: &str) -> io::Result<u64> {
+    trusted_cgroup_id(&unit_cgroup(unit)?)
+}
+
+/// Key of an open file, e.g. `/proc/<pid>/exe` of a running process.
+pub fn key_of_open(file: &File) -> Result<ExeKey, KeyError> {
+    key_of_file(file)
+}
+
+fn key_of_file(file: &File) -> Result<ExeKey, KeyError> {
+    let magic = fs_magic(file)?;
     if !eligible_fs(magic) {
         return Err(KeyError::NotEligible {
             fs: fs_name(magic),
@@ -115,7 +247,7 @@ pub fn key_of(path: &Path) -> Result<ExeKey, KeyError> {
     Ok(ExeKey {
         dev: meta.dev(),
         ino: meta.ino(),
-        generation: generation(&file)?,
+        generation: generation(file)?,
     })
 }
 
@@ -186,6 +318,95 @@ mod tests {
             }
             Err(KeyError::NotEligible { .. }) => {} // e.g. the build dir on tmpfs or 9p
             Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn files_users_can_replace_are_untrusted() {
+        if std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+            eprintln!("running as root; ownership checks cannot fail here, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        match resolve_trusted(&path) {
+            Err(KeyError::Untrusted(why)) => assert!(why.contains("not root"), "{why}"),
+            other => panic!("expected Untrusted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn system_binaries_are_trusted() {
+        // Root-owned file in root-owned directories: never Untrusted. It may
+        // still be NotEligible when /usr sits on overlayfs (containers).
+        match resolve_trusted(Path::new("/usr/bin/env")) {
+            Ok(_) | Err(KeyError::NotEligible { .. }) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn sticky_root_directories_are_accepted_others_are_not() {
+        let p = Path::new("/x");
+        assert!(
+            check_owner_and_mode(p, 0, 0o41777, true).is_ok(),
+            "/tmp style"
+        );
+        assert!(
+            check_owner_and_mode(p, 0, 0o40777, true).is_err(),
+            "world-writable"
+        );
+        assert!(
+            check_owner_and_mode(p, 0, 0o40775, true).is_err(),
+            "group-writable"
+        );
+        assert!(
+            check_owner_and_mode(p, 0, 0o101777, false).is_err(),
+            "sticky file"
+        );
+        assert!(
+            check_owner_and_mode(p, 1000, 0o100755, false).is_err(),
+            "not root"
+        );
+        assert!(check_owner_and_mode(p, 0, 0o100755, false).is_ok());
+    }
+
+    #[test]
+    fn unit_names_are_validated() {
+        for bad in ["", "..", ".", "../etc", "a/b"] {
+            let err = unit_cgroup_id(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        let missing = unit_cgroup_id("speculor-no-such-unit-xyz.service").unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            unit_cgroup_id("--user").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn running_system_units_resolve_to_their_cgroup() {
+        // Only meaningful where systemd runs (the CI runner, most hosts).
+        let Ok(dir) = unit_cgroup("systemd-journald.service") else {
+            eprintln!("no systemd here, skipping");
+            return;
+        };
+        assert!(dir.starts_with(CGROUP_ROOT), "{}", dir.display());
+        let id = trusted_cgroup_id(&dir).unwrap();
+        assert_eq!(id, std::fs::metadata(&dir).unwrap().ino());
+    }
+
+    #[test]
+    fn cgroups_outside_the_trusted_tree_are_refused() {
+        for dir in [
+            "/tmp/x",
+            "/sys/fs/cgroup/../../tmp",
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice",
+        ] {
+            let err = trusted_cgroup_id(Path::new(dir)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{dir}");
         }
     }
 }

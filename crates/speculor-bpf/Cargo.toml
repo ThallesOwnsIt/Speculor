@@ -14,5 +14,8 @@ socket2 = { version = "0.6", features = ["all"] }
 [build-dependencies]
 libbpf-cargo = "0.27"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

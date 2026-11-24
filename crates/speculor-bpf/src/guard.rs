@@ -34,7 +34,13 @@ pub const MODULE_NAME_LEN: usize = 56;
 pub const CANARY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Size of `struct guard_event` in `guard.bpf.c`.
-const EVENT_SIZE: usize = 144;
+const EVENT_SIZE: usize = 472;
+/// Path names in an event (`PATH_COMPONENTS`, `PATH_NAME_LEN`).
+const PATH_COMPONENTS: usize = 10;
+const PATH_NAME_LEN: usize = 32;
+const PATH_COMPLETE: u8 = 1;
+const PATH_TOO_DEEP: u8 = 2;
+const PATH_NAME_CUT: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Hook {
@@ -138,6 +144,8 @@ pub struct GuardEvent {
     pub tier: Tier,
     pub action: u8,
     pub denied: bool,
+    /// An allow rule let the operation through.
+    pub allowed: bool,
     pub tgid: u32,
     pub uid: u32,
     /// `socket_create` only.
@@ -163,6 +171,12 @@ pub struct GuardEvent {
     pub comm: String,
     /// `kernel_module_request` only: the requested module name.
     pub module: String,
+    /// Executable path the kernel saw (decision events only), relative to
+    /// the caller's mount namespace. `None` when it was too deep or a name
+    /// too long to report in full. For display and for proposing rules:
+    /// check it against [`GuardEvent::exe_key`] before trusting it, and
+    /// never match on it (ADR 0004).
+    pub exe_path: Option<std::path::PathBuf>,
 }
 
 impl GuardEvent {
@@ -206,6 +220,7 @@ impl GuardEvent {
             tier: Tier::from_code(data[22])?,
             action: data[23],
             denied: data[24] != 0,
+            allowed: data[25] != 0,
             exe_ino: u64::from_ne_bytes(ino),
             exe_dev: u32_at(8),
             tgid: u32_at(12),
@@ -220,8 +235,33 @@ impl GuardEvent {
             exe_gen: u32_at(128),
             exe_stat_dev: u32_at(132),
             euid: u32_at(136),
+            exe_path: exe_path(data[144], data[145], &data[152..EVENT_SIZE]),
         })
     }
+}
+
+/// Joins path names reported leaf first.
+fn exe_path(depth: u8, flags: u8, names: &[u8]) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let depth = usize::from(depth);
+    if flags & PATH_COMPLETE == 0
+        || flags & (PATH_TOO_DEEP | PATH_NAME_CUT) != 0
+        || depth == 0
+        || depth > PATH_COMPONENTS
+    {
+        return None;
+    }
+    let mut path = Vec::new();
+    for i in (0..depth).rev() {
+        let raw = &names[i * PATH_NAME_LEN..(i + 1) * PATH_NAME_LEN];
+        let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+        if name.is_empty() || name.contains(&b'/') {
+            return None;
+        }
+        path.push(b'/');
+        path.extend_from_slice(name);
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&path)))
 }
 
 fn c_string(bytes: &[u8]) -> String {
@@ -235,6 +275,145 @@ pub fn kernel_dev_to_user(dev: u32) -> u64 {
     let major = u64::from(dev >> 20);
     let minor = u64::from(dev & 0xfffff);
     (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+/// Inverse of [`kernel_dev_to_user`]: `st_dev` back to the kernel's
+/// `major << 20 | minor`, which is how the BPF side compares devices.
+pub fn user_dev_to_kernel(dev: u64) -> u32 {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    ((major << 20) | (minor & 0xfffff)) as u32
+}
+
+/// Operations the allowlist can hold (`ALLOW_OPS` in `guard.bpf.c`).
+pub const ALLOW_OPS: usize = 256;
+/// Allow rules per operation (`ALLOW_PER_OP` in `guard.bpf.c`).
+pub const ALLOW_PER_OP: usize = 8;
+/// Sizes of `struct allow_key`, `struct allow_id` and `struct allow_set`.
+const ALLOW_KEY_SIZE: usize = 64;
+const ALLOW_ID_SIZE: usize = 32;
+const ALLOW_SET_SIZE: usize = 8 + ALLOW_PER_OP * ALLOW_ID_SIZE;
+
+/// An allow rule (ADR 0004): lets an operation through for callers that
+/// match every fact the rule sets. A rule must name a service (`cgroup_id`)
+/// or a user (`euid`); the executable alone is never enough, because anyone
+/// can launch it and inject code into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowRule {
+    pub hook: Hook,
+    /// `socket_create`: the address family allowed. Required there.
+    pub family: Option<u32>,
+    /// `kernel_module_request`: the module name allowed; `None` = any.
+    pub module: Option<String>,
+    pub exe: Option<identity::ExeKey>,
+    pub cgroup_id: Option<u64>,
+    pub euid: Option<u32>,
+}
+
+impl AllowRule {
+    /// Checks the rule against ADR 0004 and the hook's needs.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cgroup_id.is_none() && self.euid.is_none() {
+            return Err(
+                "an allow rule needs a service (cgroup) or a user (euid): the executable alone \
+                 can be launched and injected by anyone (ADR 0004)"
+                    .into(),
+            );
+        }
+        match self.hook {
+            Hook::SocketCreate => match self.family {
+                Some(f) if f < MAX_FAMILY => {}
+                Some(f) => return Err(format!("address family {f} is out of range")),
+                None => return Err("a socket_create rule needs an address family".into()),
+            },
+            Hook::UsernsCreate if self.family.is_some() => {
+                return Err("userns_create rules take no address family".into());
+            }
+            Hook::KernelModuleRequest if self.family.is_some() => {
+                return Err("kernel_module_request rules take no address family".into());
+            }
+            _ => {}
+        }
+        if self.module.is_some() && self.hook != Hook::KernelModuleRequest {
+            return Err("only kernel_module_request rules take a module name".into());
+        }
+        if let Some(m) = &self.module {
+            module_key(m).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// `struct allow_key`: the operation the rule allows. A module rule
+    /// without a name has an all-zero name and covers every module.
+    fn op_key(&self) -> [u8; ALLOW_KEY_SIZE] {
+        let mut b = [0u8; ALLOW_KEY_SIZE];
+        b[0] = self.hook.code();
+        b[4..8].copy_from_slice(&self.family.unwrap_or(0).to_ne_bytes());
+        if let Some(m) = &self.module {
+            b[8..8 + m.len()].copy_from_slice(m.as_bytes());
+        }
+        b
+    }
+
+    /// `struct allow_id`: who the rule lets through.
+    fn id_bytes(&self) -> [u8; ALLOW_ID_SIZE] {
+        let mut b = [0u8; ALLOW_ID_SIZE];
+        let mut matches = 0u8;
+        if let Some(exe) = self.exe {
+            matches |= 1;
+            b[4..8].copy_from_slice(&user_dev_to_kernel(exe.dev).to_ne_bytes());
+            b[8..16].copy_from_slice(&exe.ino.to_ne_bytes());
+            b[16..20].copy_from_slice(&exe.generation.to_ne_bytes());
+        }
+        if let Some(uid) = self.euid {
+            matches |= 4;
+            b[20..24].copy_from_slice(&uid.to_ne_bytes());
+        }
+        if let Some(cg) = self.cgroup_id {
+            matches |= 2;
+            b[24..32].copy_from_slice(&cg.to_ne_bytes());
+        }
+        b[0] = matches;
+        b
+    }
+}
+
+/// Groups rules by operation into `struct allow_set` values.
+fn allow_sets(
+    rules: &[AllowRule],
+) -> Result<std::collections::BTreeMap<[u8; ALLOW_KEY_SIZE], Vec<u8>>, String> {
+    let mut sets: std::collections::BTreeMap<[u8; ALLOW_KEY_SIZE], Vec<[u8; ALLOW_ID_SIZE]>> =
+        std::collections::BTreeMap::new();
+    for (i, rule) in rules.iter().enumerate() {
+        rule.validate()
+            .map_err(|e| format!("allow rule {i}: {e}"))?;
+        let ids = sets.entry(rule.op_key()).or_default();
+        let id = rule.id_bytes();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        if ids.len() > ALLOW_PER_OP {
+            return Err(format!(
+                "more than {ALLOW_PER_OP} allow rules for one operation (rule {i})"
+            ));
+        }
+    }
+    if sets.len() > ALLOW_OPS {
+        return Err(format!(
+            "allow rules cover more than {ALLOW_OPS} operations"
+        ));
+    }
+    Ok(sets
+        .into_iter()
+        .map(|(key, ids)| {
+            let mut v = vec![0u8; ALLOW_SET_SIZE];
+            v[0..4].copy_from_slice(&(ids.len() as u32).to_ne_bytes());
+            for (j, id) in ids.iter().enumerate() {
+                v[8 + j * ALLOW_ID_SIZE..8 + (j + 1) * ALLOW_ID_SIZE].copy_from_slice(id);
+            }
+            (key, v)
+        })
+        .collect())
 }
 
 /// Map key for a module name: zero-padded, as the BPF side reads it. Names
@@ -450,6 +629,26 @@ impl Guard {
             .update(&0u32.to_ne_bytes(), &[action as u8], MapFlags::ANY)
     }
 
+    /// Replaces the whole allowlist. Every rule is validated first; nothing
+    /// is written if one is invalid. Each operation's rules are replaced in
+    /// one map update, so a check sees either the old or the new set for
+    /// that operation; across operations the switch is not atomic.
+    pub fn set_allow_rules(&self, rules: &[AllowRule]) -> libbpf_rs::Result<()> {
+        let sets = allow_sets(rules).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let map = &self.skel.maps.allow_rules;
+        let stale: Vec<Vec<u8>> = map
+            .keys()
+            .filter(|k| !sets.keys().any(|n| n.as_slice() == k.as_slice()))
+            .collect();
+        for (key, value) in &sets {
+            map.update(key, value, MapFlags::ANY)?;
+        }
+        for key in stale {
+            map.delete(&key)?;
+        }
+        Ok(())
+    }
+
     /// Waits up to `timeout` and returns every event received, including any
     /// set aside during self-tests.
     pub fn poll_events(&mut self, timeout: Duration) -> libbpf_rs::Result<Vec<GuardEvent>> {
@@ -662,6 +861,45 @@ mod tests {
         d
     }
 
+    /// Writes path names leaf first, as the BPF side does.
+    fn with_path(mut d: Vec<u8>, names_leaf_first: &[&str], flags: u8) -> Vec<u8> {
+        d[144] = names_leaf_first.len() as u8;
+        d[145] = flags;
+        for (i, n) in names_leaf_first.iter().enumerate() {
+            let o = 152 + i * PATH_NAME_LEN;
+            d[o..o + n.len()].copy_from_slice(n.as_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn joins_kernel_path_names() {
+        let d = with_path(
+            sample(1, 1, 2),
+            &["iwd", "iwd", "lib", "usr"],
+            PATH_COMPLETE,
+        );
+        let e = GuardEvent::parse(&d).unwrap();
+        assert_eq!(
+            e.exe_path.as_deref(),
+            Some(std::path::Path::new("/usr/lib/iwd/iwd"))
+        );
+        for flags in [
+            0,
+            PATH_COMPLETE | PATH_TOO_DEEP,
+            PATH_COMPLETE | PATH_NAME_CUT,
+        ] {
+            let d = with_path(sample(1, 1, 2), &["x", "usr"], flags);
+            assert_eq!(
+                GuardEvent::parse(&d).unwrap().exe_path,
+                None,
+                "flags {flags}"
+            );
+        }
+        let empty = with_path(sample(1, 1, 2), &[], PATH_COMPLETE);
+        assert_eq!(GuardEvent::parse(&empty).unwrap().exe_path, None);
+    }
+
     #[test]
     fn parses_decision_events() {
         let e = GuardEvent::parse(&sample(1, 1, 2)).unwrap();
@@ -747,5 +985,156 @@ mod tests {
         assert_eq!(kernel_dev_to_user((8 << 20) | 1), 0x801);
         assert_eq!(kernel_dev_to_user((259 << 20) | 2), 0x10302);
         assert_eq!(kernel_dev_to_user(0x123), 0x10_0023);
+    }
+
+    #[test]
+    fn device_encodings_round_trip() {
+        for kernel in [
+            (8u32 << 20) | 1,
+            (259 << 20) | 2,
+            0x123,
+            65,
+            (4095 << 20) | 0xfffff,
+        ] {
+            assert_eq!(
+                user_dev_to_kernel(kernel_dev_to_user(kernel)),
+                kernel,
+                "{kernel:#x}"
+            );
+        }
+    }
+
+    fn rule(hook: Hook) -> AllowRule {
+        AllowRule {
+            hook,
+            family: None,
+            module: None,
+            exe: None,
+            cgroup_id: None,
+            euid: None,
+        }
+    }
+
+    #[test]
+    fn executable_alone_is_never_enough() {
+        let exe = identity::ExeKey {
+            dev: 0x10301,
+            ino: 7,
+            generation: 9,
+        };
+        let only_exe = AllowRule {
+            family: Some(AF_ALG),
+            exe: Some(exe),
+            ..rule(Hook::SocketCreate)
+        };
+        assert!(only_exe.validate().unwrap_err().contains("ADR 0004"));
+        let with_user = AllowRule {
+            euid: Some(1000),
+            ..only_exe.clone()
+        };
+        assert!(with_user.validate().is_ok());
+        let with_service = AllowRule {
+            cgroup_id: Some(42),
+            ..only_exe
+        };
+        assert!(with_service.validate().is_ok());
+    }
+
+    #[test]
+    fn hook_specific_fields_are_checked() {
+        let socket_without_family = AllowRule {
+            euid: Some(0),
+            ..rule(Hook::SocketCreate)
+        };
+        assert!(socket_without_family.validate().is_err());
+        let userns_with_family = AllowRule {
+            euid: Some(0),
+            family: Some(AF_ALG),
+            ..rule(Hook::UsernsCreate)
+        };
+        assert!(userns_with_family.validate().is_err());
+        let module_on_socket = AllowRule {
+            euid: Some(0),
+            family: Some(AF_ALG),
+            module: Some("tcp_vegas".into()),
+            ..rule(Hook::SocketCreate)
+        };
+        assert!(module_on_socket.validate().is_err());
+        let kmod = AllowRule {
+            euid: Some(0),
+            module: Some("tcp_vegas".into()),
+            ..rule(Hook::KernelModuleRequest)
+        };
+        assert!(kmod.validate().is_ok());
+    }
+
+    #[test]
+    fn encodes_allow_rules_like_the_bpf_structs() {
+        let r = AllowRule {
+            hook: Hook::KernelModuleRequest,
+            family: None,
+            module: Some("tcp_vegas".into()),
+            exe: Some(identity::ExeKey {
+                dev: 0x10301,
+                ino: 0x1122_3344,
+                generation: 9,
+            }),
+            cgroup_id: Some(0xabcd),
+            euid: Some(65534),
+        };
+        let k = r.op_key();
+        assert_eq!(k[0], 3, "hook code");
+        assert_eq!(&k[8..17], b"tcp_vegas");
+        assert!(k[17..].iter().all(|&x| x == 0));
+        let b = r.id_bytes();
+        assert_eq!(b[0], 1 | 2 | 4, "exe, cgroup and euid all required");
+        let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!(u32_at(4), (259 << 20) | 1);
+        assert_eq!(
+            u64::from_ne_bytes(b[8..16].try_into().unwrap()),
+            0x1122_3344
+        );
+        assert_eq!(u32_at(16), 9);
+        assert_eq!(u32_at(20), 65534);
+        assert_eq!(u64::from_ne_bytes(b[24..32].try_into().unwrap()), 0xabcd);
+    }
+
+    #[test]
+    fn groups_rules_by_operation() {
+        let user = |uid| AllowRule {
+            euid: Some(uid),
+            family: Some(AF_ALG),
+            ..rule(Hook::SocketCreate)
+        };
+        let sets = allow_sets(&[user(1), user(2), user(1)]).unwrap();
+        assert_eq!(sets.len(), 1);
+        let v = sets.values().next().unwrap();
+        assert_eq!(v.len(), ALLOW_SET_SIZE);
+        assert_eq!(
+            u32::from_ne_bytes(v[0..4].try_into().unwrap()),
+            2,
+            "duplicates merged"
+        );
+        let too_many: Vec<_> = (0..=ALLOW_PER_OP as u32).map(user).collect();
+        assert!(allow_sets(&too_many).unwrap_err().contains("more than"));
+        let any_module = AllowRule {
+            euid: Some(0),
+            ..rule(Hook::KernelModuleRequest)
+        };
+        let one_module = AllowRule {
+            module: Some("tcp_vegas".into()),
+            ..any_module.clone()
+        };
+        assert_eq!(allow_sets(&[any_module, one_module]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn parses_the_allowed_flag() {
+        let mut d = sample(1, 1, 1);
+        d[24] = 0;
+        d[25] = 1;
+        let e = GuardEvent::parse(&d).unwrap();
+        assert!(e.allowed);
+        assert!(!e.denied);
     }
 }

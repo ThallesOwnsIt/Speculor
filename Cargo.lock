@@ -734,10 +734,12 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "flate2",
+ "libc",
  "serde",
  "serde_json",
  "speculor-bpf",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -748,6 +750,7 @@ dependencies = [
  "libbpf-rs",
  "libc",
  "socket2",
+ "tempfile",
 ]
 
 [[package]]

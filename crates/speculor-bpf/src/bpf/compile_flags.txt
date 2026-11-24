@@ -1,0 +1,6 @@
+-target
+bpf
+-D__TARGET_ARCH_x86
+-Iinclude/x86_64
+-fms-extensions
+-Wno-microsoft-anon-tag
