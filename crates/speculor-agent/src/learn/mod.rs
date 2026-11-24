@@ -24,9 +24,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use speculor_bpf::allowlist::{AllowSpec, Service};
 use speculor_bpf::guard::{
-    self, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, MAX_FAMILY, SelfTest, Tier,
+    self, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, LoadPolicy, MAX_FAMILY,
+    REASON_BLOCKED, REASON_UNTRUSTED, SelfTest, Tier,
 };
 use speculor_bpf::identity::{self, ExeKey, KeyError};
+use speculor_bpf::ksyms::Ksyms;
 
 /// Families every host uses (unix, inet, inet6, netlink). Auditing them
 /// would flood the ring buffer, and no shield cuts them as a whole.
@@ -48,7 +50,10 @@ impl Operation {
         Self {
             hook: e.hook,
             family: (e.hook == Hook::SocketCreate).then_some(e.family as u32),
-            module: (e.hook == Hook::KernelModuleRequest).then(|| e.module.clone()),
+            // The module requested or loaded, or the file a usermode helper
+            // executes.
+            module: (e.hook != Hook::SocketCreate && e.hook != Hook::UsernsCreate)
+                .then(|| e.module.clone()),
         }
     }
 
@@ -58,6 +63,8 @@ impl Operation {
                 format!("socket_create {} ({f})", names::family_name(f))
             }
             (Hook::KernelModuleRequest, _, Some(m)) => format!("kernel_module_request {m}"),
+            (Hook::KernelReadFile, _, Some(m)) => format!("module load {m}"),
+            (Hook::BprmCheck, _, Some(f)) => format!("usermode-helper exec {f}"),
             (hook, _, _) => hook.name().to_string(),
         }
     }
@@ -73,6 +80,9 @@ struct RawWho {
     fs_magic: u64,
     cgroup_id: u64,
     euid: u32,
+    kthread: bool,
+    cap_sys_module: bool,
+    kfunc: u64,
 }
 
 impl RawWho {
@@ -85,8 +95,96 @@ impl RawWho {
             fs_magic: e.fs_magic,
             cgroup_id: e.cgroup_id,
             euid: e.euid,
+            kthread: e.origin.kthread,
+            cap_sys_module: e.origin.cap_sys_module,
+            kfunc: e.origin.kfunc,
         }
     }
+}
+
+/// Kernel functions that run work a user's request set in motion: a kernel
+/// thread running one of them may act for an unprivileged user (ADR 0005,
+/// origin class H). Until the handoff is correlated, such requests are
+/// treated like unattributed ones, never as trusted internal work.
+pub const HANDOFF_FUNCTIONS: &[&str] = &[
+    // Crypto template probes: an unprivileged AF_ALG bind can start one.
+    "cryptomgr_probe",
+];
+
+/// Origin of an operation (ADR 0005).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OriginClass {
+    /// A user process, in its own context: the identity is exact.
+    User {
+        /// Holds `CAP_SYS_MODULE` in the initial user namespace.
+        privileged: bool,
+    },
+    /// A kernel thread running a known kernel-internal function.
+    KernelInternal { function: String },
+    /// A kernel thread running work a user request may have started.
+    KernelHandoff { function: String },
+    /// A kernel thread whose function is unknown.
+    KernelUnknown,
+}
+
+impl OriginClass {
+    fn of(kthread: bool, cap_sys_module: bool, function: Option<&str>) -> Self {
+        match (kthread, function) {
+            (false, _) => OriginClass::User {
+                privileged: cap_sys_module,
+            },
+            (true, Some(f)) if HANDOFF_FUNCTIONS.contains(&f) => OriginClass::KernelHandoff {
+                function: f.to_string(),
+            },
+            (true, Some(f)) => OriginClass::KernelInternal {
+                function: f.to_string(),
+            },
+            (true, None) => OriginClass::KernelUnknown,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            OriginClass::User { privileged: true } => {
+                "user process holding CAP_SYS_MODULE (could load modules itself)".into()
+            }
+            OriginClass::User { privileged: false } => "unprivileged user process".into(),
+            OriginClass::KernelInternal { function } => format!("kernel thread running {function}"),
+            OriginClass::KernelHandoff { function } => format!(
+                "kernel thread running {function}, on behalf of a request that may come from \
+                 an unprivileged user (not yet correlated)"
+            ),
+            OriginClass::KernelUnknown => "kernel thread, function unknown".into(),
+        }
+    }
+}
+
+/// Functions larger than this are implausible: an address that far past
+/// the nearest symbol lies in code kallsyms does not list (BPF trampolines
+/// and programs) and is dropped rather than misnamed.
+const MAX_FUNCTION_OFFSET: u64 = 0x10000;
+
+/// The kernel callers behind a module request, plumbing removed: the frames
+/// after `__request_module` (or all of them when it is absent), without the
+/// BPF and LSM frames and without addresses no symbol plausibly covers.
+fn call_chain(stack: &[u64], ksyms: &Ksyms) -> Vec<String> {
+    let named: Vec<String> = stack
+        .iter()
+        .filter_map(|a| match ksyms.resolve(*a) {
+            Some((_, off)) if off <= MAX_FUNCTION_OFFSET => Some(ksyms.describe(*a)),
+            _ => None,
+        })
+        .collect();
+    let after = named
+        .iter()
+        .position(|n| n.starts_with("__request_module"))
+        .map_or(0, |i| i + 1);
+    named[after..]
+        .iter()
+        .filter(|n| !(n.starts_with("bpf_") || n.starts_with("security_")))
+        .take(6)
+        .cloned()
+        .collect()
 }
 
 /// One operation performed by one identity, possibly many times.
@@ -106,6 +204,20 @@ pub struct Observation {
     pub cgroup_path: Option<PathBuf>,
     pub first_seen: SystemTime,
     pub last_seen: SystemTime,
+    pub origin: OriginClass,
+    /// Kernel callers behind the first module request seen (names when
+    /// running as root, raw addresses otherwise).
+    pub call_chain: Vec<String>,
+    /// `REASON_*` bits seen (load and executor stages: untrusted, blocked).
+    pub reason: u8,
+    /// The loaded or executed file's path (load and executor stages).
+    pub file_path: Option<PathBuf>,
+    /// Raw facts behind `origin` and `call_chain`, named again by
+    /// [`Learner::finish`] once modules loaded during the session are in
+    /// kallsyms.
+    kfunc: u64,
+    kthread: bool,
+    stack: Vec<u64>,
 }
 
 /// Aggregates audit events into observations.
@@ -114,6 +226,7 @@ pub struct Learner {
     obs: HashMap<(Operation, RawWho), Observation>,
     cgroups: HashMap<u64, PathBuf>,
     cgroup_misses: HashSet<u64>,
+    ksyms: Ksyms,
     pub events: u64,
 }
 
@@ -121,8 +234,15 @@ impl Learner {
     pub fn new() -> Self {
         Self {
             cgroups: names::cgroup_tree(),
+            ksyms: Ksyms::load().unwrap_or_default(),
             ..Self::default()
         }
+    }
+
+    /// Kernel symbols the learner names functions with.
+    pub fn with_ksyms(mut self, ksyms: Ksyms) -> Self {
+        self.ksyms = ksyms;
+        self
     }
 
     /// Records one event. Paths are read now, while the process most likely
@@ -140,10 +260,22 @@ impl Learner {
         }
         let cgroup_path = self.cgroups.get(&e.cgroup_id).cloned();
         let key = e.exe_key();
+        let function = (e.origin.kfunc != 0)
+            .then(|| self.ksyms.name(e.origin.kfunc))
+            .flatten();
+        let origin = OriginClass::of(e.origin.kthread, e.origin.cap_sys_module, function);
+        let chain = call_chain(&e.stack, &self.ksyms);
         let o = self
             .obs
             .entry((Operation::of(e), RawWho::of(e)))
             .or_insert_with(|| Observation {
+                origin,
+                call_chain: chain,
+                kfunc: e.origin.kfunc,
+                kthread: e.origin.kthread,
+                stack: e.stack.clone(),
+                reason: 0,
+                file_path: None,
                 op: Operation::of(e),
                 key,
                 fs_magic: e.fs_magic,
@@ -158,11 +290,22 @@ impl Learner {
             });
         o.count += 1;
         o.last_seen = now;
+        o.reason |= e.reason;
+        if matches!(e.hook, Hook::KernelReadFile | Hook::BprmCheck) && o.file_path.is_none() {
+            // The event's path is the loaded or executed file here, not the
+            // process's executable.
+            o.file_path = e.exe_path.clone();
+        }
         if o.comms.len() < 4 {
             o.comms.insert(e.comm.clone());
         }
         if o.exe_path.is_none() {
-            o.exe_path = kernel_path(e, key).or_else(|| names::proc_exe(e.tgid, key));
+            let from_kernel = if e.hook.takes_allow_rules() {
+                kernel_path(e, key)
+            } else {
+                None
+            };
+            o.exe_path = from_kernel.or_else(|| names::proc_exe(e.tgid, key));
         }
         if o.cgroup_path.is_none() {
             o.cgroup_path = cgroup_path;
@@ -172,6 +315,19 @@ impl Learner {
     /// Last resort for executables whose process exited before its path was
     /// read: search the usual directories for their keys.
     pub fn finish(&mut self) {
+        // Modules loaded during the session (often the very ones requested)
+        // were not in kallsyms when the session started.
+        if let Ok(k) = Ksyms::load()
+            && k.usable()
+        {
+            self.ksyms = k;
+        }
+        for o in self.obs.values_mut() {
+            let function = (o.kfunc != 0).then(|| self.ksyms.name(o.kfunc)).flatten();
+            let privileged = matches!(o.origin, OriginClass::User { privileged: true });
+            o.origin = OriginClass::of(o.kthread, privileged, function);
+            o.call_chain = call_chain(&o.stack, &self.ksyms);
+        }
         let wanted: Vec<ExeKey> = self
             .obs
             .values()
@@ -203,7 +359,9 @@ impl Learner {
     /// Candidate rules covering every observation.
     pub fn candidates(&self) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
-        for o in self.observations() {
+        for o in self.observations().into_iter().filter(|o| {
+            matches!(o.origin, OriginClass::User { .. }) && o.op.hook.takes_allow_rules()
+        }) {
             let (exe, exe_note) = exe_for(o);
             let (service, service_note) = service_for(o.cgroup_path.as_deref());
             let (strength, spec) = match (exe, service) {
@@ -236,7 +394,19 @@ impl Learner {
             c.euids.insert(o.euid);
             c.first_seen = c.first_seen.min(o.first_seen);
             c.last_seen = c.last_seen.max(o.last_seen);
-            for note in [exe_note, service_note].into_iter().flatten() {
+            let kmod = o.op.hook == Hook::KernelModuleRequest;
+            let privilege_note =
+                (kmod && o.origin == OriginClass::User { privileged: true }).then(|| {
+                    "requester holds CAP_SYS_MODULE: it could load the module itself, so autoload \
+                 gives it nothing (ADR 0005)"
+                        .to_string()
+                });
+            let chain_note = (kmod && !o.call_chain.is_empty())
+                .then(|| format!("requested through {}", o.call_chain.join(" <- ")));
+            for note in [exe_note, service_note, privilege_note, chain_note]
+                .into_iter()
+                .flatten()
+            {
                 if !c.notes.contains(&note) {
                     c.notes.push(note);
                 }
@@ -259,6 +429,70 @@ impl Learner {
                 ))
         });
         out
+    }
+}
+
+/// How the load or executor stage judged a file.
+pub fn stage_verdict(reason: u8) -> &'static str {
+    match (reason & REASON_UNTRUSTED != 0, reason & REASON_BLOCKED != 0) {
+        (false, false) => "trusted",
+        (true, false) => "UNTRUSTED file (integrity gate)",
+        (false, true) => "blocked by a shield",
+        (true, true) => "UNTRUSTED and blocked",
+    }
+}
+
+/// A module request made by a kernel thread. Allow rules (ADR 0004) cannot
+/// express these; they feed the request matrix of ADR 0005.
+#[derive(Debug, Clone)]
+pub struct KernelRequest {
+    pub op: Operation,
+    pub origin: OriginClass,
+    pub count: u64,
+    pub call_chain: Vec<String>,
+    pub first_seen: SystemTime,
+    pub last_seen: SystemTime,
+}
+
+impl Learner {
+    /// Operations performed by kernel threads, grouped by origin.
+    pub fn kernel_requests(&self) -> Vec<KernelRequest> {
+        let mut out: Vec<KernelRequest> = Vec::new();
+        for o in self.observations().into_iter().filter(|o| {
+            !matches!(o.origin, OriginClass::User { .. }) && o.op.hook == Hook::KernelModuleRequest
+        }) {
+            match out
+                .iter_mut()
+                .find(|k| k.op == o.op && k.origin == o.origin)
+            {
+                Some(k) => {
+                    k.count += o.count;
+                    k.first_seen = k.first_seen.min(o.first_seen);
+                    k.last_seen = k.last_seen.max(o.last_seen);
+                }
+                None => out.push(KernelRequest {
+                    op: o.op.clone(),
+                    origin: o.origin.clone(),
+                    count: o.count,
+                    call_chain: o.call_chain.clone(),
+                    first_seen: o.first_seen,
+                    last_seen: o.last_seen,
+                }),
+            }
+        }
+        out.sort_by(|a, b| (&a.origin, &a.op).cmp(&(&b.origin, &b.op)));
+        out
+    }
+}
+
+impl Learner {
+    /// Module loads and usermode-helper execs (ADR 0005 load and executor
+    /// stages), for review.
+    pub fn stage_observations(&self) -> Vec<&Observation> {
+        self.observations()
+            .into_iter()
+            .filter(|o| matches!(o.op.hook, Hook::KernelReadFile | Hook::BprmCheck))
+            .collect()
     }
 }
 
@@ -435,6 +669,7 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
                 .try_for_each(|f| g.set_socket_family(f, Action::Audit)),
             Hook::UsernsCreate => g.set_userns(Action::Audit),
             Hook::KernelModuleRequest => g.set_module_default(Action::Audit),
+            Hook::KernelReadFile | Hook::BprmCheck => g.set_load_policy(&LoadPolicy::AUDIT),
         };
         set.map_err(|e| format!("cannot set {} to audit: {e}", hook.name()))?;
     }

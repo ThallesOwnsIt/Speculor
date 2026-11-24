@@ -7,7 +7,8 @@
 //!
 //! Usage: allowlist <work directory on ext4 or btrfs>
 //! Child modes (used by this lab and by `scripts/vm-learn.sh`):
-//! `--child-alg`, `--child-userns`, `--child-socket <family>`.
+//! `--child-alg`, `--child-userns`, `--child-socket <family>`,
+//! `--child-alg-bind <type> <name>`.
 //! `scripts/vm-allowlist.sh` prepares the filesystems and runs it.
 
 use std::path::{Path, PathBuf};
@@ -35,6 +36,10 @@ fn main() -> ExitCode {
         Some("--child-userns") => child_userns(),
         Some("--child-alg-on") => child_alg_on(args.get(2).map(Path::new)),
         Some("--child-socket") => child_socket(args.get(2).and_then(|f| f.parse().ok())),
+        Some("--child-alg-bind") => child_alg_bind(
+            args.get(2).map_or("", String::as_str),
+            args.get(3).map_or("", String::as_str),
+        ),
         Some(dir) => run(Path::new(dir)),
         None => {
             eprintln!("usage: allowlist <work directory on ext4 or btrfs>");
@@ -65,6 +70,47 @@ fn child_socket(family: Option<i32>) -> ExitCode {
         Ok(_) => ExitCode::from(OK as u8),
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => ExitCode::from(DENIED as u8),
         Err(_) => ExitCode::from(2),
+    }
+}
+
+/// Binds an AF_ALG socket to `name` of `kind` ("aead", "skcipher"), which
+/// makes the kernel look the algorithm up and, for a template that is not
+/// loaded, probe it from a kernel thread (`cryptomgr_probe`). Exit 0 if the
+/// bind worked, 1 if denied, 2 otherwise.
+#[allow(unsafe_code)]
+fn child_alg_bind(kind: &str, name: &str) -> ExitCode {
+    let Ok(sock) = Socket::new(
+        Domain::from(AF_ALG as i32),
+        Type::from(SOCK_SEQPACKET),
+        None,
+    ) else {
+        return ExitCode::from(DENIED as u8);
+    };
+    // SAFETY: sockaddr_alg is plain data; all-zero is a valid value.
+    let mut sa: libc::sockaddr_alg = unsafe { std::mem::zeroed() };
+    sa.salg_family = AF_ALG as libc::sa_family_t;
+    if kind.len() >= sa.salg_type.len() || name.len() >= sa.salg_name.len() {
+        return ExitCode::from(2);
+    }
+    sa.salg_type[..kind.len()].copy_from_slice(kind.as_bytes());
+    sa.salg_name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: the descriptor is open and `sa` is a valid sockaddr_alg of
+    // the length given.
+    let rc = unsafe {
+        libc::bind(
+            std::os::fd::AsRawFd::as_raw_fd(&sock),
+            (&raw const sa).cast(),
+            std::mem::size_of::<libc::sockaddr_alg>() as libc::socklen_t,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    if rc == 0 {
+        ExitCode::from(OK as u8)
+    } else if err.raw_os_error() == Some(libc::EPERM) {
+        ExitCode::from(DENIED as u8)
+    } else {
+        eprintln!("bind {kind} {name}: {err}");
+        ExitCode::from(2)
     }
 }
 

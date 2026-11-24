@@ -37,10 +37,35 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   in_svc "$w/me/app" --child-alg           # what + where
   $nobody "$w/mt/app" --child-alg          # tmpfs: coarse, disabled
   $nobody "$w/me/app" --child-socket 19    # AF_ECONET + module net-pf-19
+  # ADR 0005, origin H: an unprivileged AF_ALG bind to a template that is
+  # not loaded makes a kernel thread (cryptomgr_probe) request the module.
+  # Some kernels restrict which algorithms unprivileged binds may use, so
+  # try templates until one binds.
+  alg=""
+  for t in "hctr2 skcipher hctr2(aes)" "ccm aead ccm(aes)" "gcm aead gcm(aes)" "lrw skcipher lrw(aes)" "xts skcipher xts(aes)" "pcbc skcipher pcbc(aes)"; do
+    set -- $t
+    f=$(modinfo -F filename "$1" 2>/dev/null)
+    [[ -n "$f" && "$f" != "(builtin)" ]] && ! grep -q "^$1 " /proc/modules || continue
+    if $nobody "$w/me/app" --child-alg-bind "$2" "$3" 2>/dev/null; then
+      alg="$2 $3"; echo "AF_ALG bind as nobody: $alg (module $1 was not loaded)"; break
+    fi
+  done
+  [[ -n "$alg" ]] || echo "no unprivileged AF_ALG bind loaded a template module; handoff case skipped"
+  in_svc "$w/me/app" --child-socket 19     # privileged requester (root, CAP_SYS_MODULE)
 
+  sleep 1
   kill -INT "$learner"; wait "$learner"
   echo "== learn summary"; cat "$w/learn.txt"
   echo "== candidates"; cat "$w/learned.toml"
+  echo "== origin checks (ADR 0005)"
+  grep -q 'through ' "$w/learn.txt" && echo "  PASS  call chains captured" || echo "  FAIL  call chains captured"
+  if [[ -n "$alg" ]]; then
+    grep -q 'kernel thread running cryptomgr_probe' "$w/learn.txt" \
+      && echo "  PASS  handoff request seen from cryptomgr_probe" \
+      || echo "  FAIL  handoff request seen from cryptomgr_probe"
+  fi
+  grep -q 'holds CAP_SYS_MODULE' "$w/learned.toml" \
+    && echo "  PASS  privileged requester recognised" || echo "  FAIL  privileged requester recognised"
   echo "== policy check"; "$speculor" policy check "$w/learned.toml"; echo "(exit $?)"
 
   echo "== enforce the learned policy"

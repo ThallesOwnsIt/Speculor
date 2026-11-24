@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn maps_engine_selection() {
         let v = from_selection(&ubuntu_selection());
-        assert_eq!(v.hooks.len(), 3);
+        assert_eq!(v.hooks.len(), Hook::ALL.len());
         let s = &v.hooks[0];
         assert_eq!(s.hook, "socket_create");
         assert_eq!(s.selected, Some(Tier::T1b));

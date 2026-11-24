@@ -11,7 +11,12 @@
  * Hooks:
  *   socket_create          address family, type, protocol (scalars)
  *   userns_create          creation of a user namespace (kernel 6.1+)
- *   kernel_module_request  module autoload, by requested name
+ *   kernel_module_request  module autoload, by requested name; with the
+ *                          matrix enabled, decided by origin (ADR 0005)
+ *   kernel_read_file       module loads (READING_MODULE, _COMPRESSED): integrity gate and
+ *                          shield blocks (ADR 0005, load stage)
+ *   bprm_check_security    execs started by the kernel's usermode helper:
+ *                          only trusted files (ADR 0005, executor stage)
  *
  * Decision: a rule (per family, for user namespaces, per module name) says
  * NONE, AUDIT or DENY. A matching allow rule (ADR 0004: executable, service
@@ -40,8 +45,15 @@
 #define ALLOW_PER_OP 8
 #define PATH_COMPONENTS 10
 #define PATH_NAME_LEN 32
-/* Mount points the path walk may cross, on top of PATH_COMPONENTS names. */
+/* Directory levels the path walk follows (names beyond PATH_COMPONENTS are
+ * walked and checked but not stored), and mount points it may cross. */
+#define PATH_WALK 16
 #define PATH_MOUNTS 4
+/* Kernel return addresses kept for kernel_module_request events. */
+#define STACK_FRAMES 16
+#define PF_WQ_WORKER 0x00000020
+#define PF_KTHREAD 0x00200000
+#define CAP_SYS_MODULE 16
 #define BTRFS_SUPER_MAGIC 0x9123683E
 #define EXT4_SUPER_MAGIC 0xEF53
 
@@ -60,6 +72,28 @@ enum guard_hook {
 	GH_SOCKET_CREATE = 1,
 	GH_USERNS_CREATE = 2,
 	GH_KERNEL_MODULE_REQUEST = 3,
+	GH_KERNEL_READ_FILE = 4,
+	GH_BPRM_CHECK = 5,
+};
+
+/* Origin classes of the request matrix (ADR 0005), in events. */
+enum kmod_class {
+	KC_USER_PRIV = 1,
+	KC_USER_UNPRIV = 2,
+	KC_KERNEL_INTERNAL = 3,
+	KC_KERNEL_HANDOFF = 4,
+	KC_KERNEL_UNKNOWN = 5,
+};
+
+/* Event `reason` bits. */
+enum guard_reason {
+	/* kernel_module_request: the module is in the risky class. */
+	GR_RISKY = 1,
+	/* kernel_read_file, bprm_check_security: the file failed the
+	 * integrity check (not in the trusted tree, or writable by others). */
+	GR_UNTRUSTED = 2,
+	/* kernel_read_file: an active shield blocks this module. */
+	GR_BLOCKED = 4,
 };
 
 enum guard_event_kind {
@@ -117,6 +151,34 @@ struct guard_event {
 	__u8 path_flags;
 	__u8 reserved3[6];
 	char path[PATH_COMPONENTS][PATH_NAME_LEN];
+	/* Origin facts (ADR 0005), decision events only. */
+	__u8 origin; /* OR_* bits */
+	/* Frames in `stack`; kernel_module_request only. */
+	__u8 stack_depth;
+	/* Request matrix origin class (KC_*), when the matrix decided. */
+	__u8 kclass;
+	/* GR_* bits explaining the decision. */
+	__u8 reason;
+	__u8 reserved4[4];
+	__u64 cap_effective;
+	/*
+	 * Kernel threads: the work function a workqueue worker is running, or
+	 * the kthread's thread function. 0 when unknown. Not forgeable from
+	 * userspace.
+	 */
+	__u64 kfunc;
+	/* Kernel call chain that reached the hook, innermost first. */
+	__u64 stack[STACK_FRAMES];
+};
+
+enum origin_flag {
+	OR_KTHREAD = 1,
+	OR_WQ_WORKER = 2,
+	/* Credentials belong to the initial user namespace. */
+	OR_INIT_USERNS = 4,
+	/* CAP_SYS_MODULE effective in the initial user namespace: the caller
+	 * could load modules itself, so autoload gives it nothing. */
+	OR_CAP_SYS_MODULE = 8,
 };
 
 enum path_flag {
@@ -125,9 +187,15 @@ enum path_flag {
 	PATH_TOO_DEEP = 2,
 	/* A name was longer than PATH_NAME_LEN - 1 and is cut. */
 	PATH_NAME_CUT = 4,
+	/* The file is not owned by root, or group/others may write it. */
+	PATH_UNTRUSTED_FILE = 8,
+	/* Same for a directory above it. */
+	PATH_UNTRUSTED_DIR = 16,
+	/* The walk ended at /lib/modules or /usr/lib/modules. */
+	PATH_MODULE_TREE = 32,
 };
 
-_Static_assert(sizeof(struct guard_event) == 472, "struct guard_event layout changed");
+_Static_assert(sizeof(struct guard_event) == 624, "struct guard_event layout changed");
 
 /*
  * Allow rules (ADR 0004), indexed by the operation they allow. A rule for
@@ -214,6 +282,107 @@ struct {
 	__type(value, struct allow_set);
 } allow_rules SEC(".maps");
 
+/*
+ * Request matrix (ADR 0005). Each cell is the action for a request nobody
+ * authorized, by origin and by module class ([0] other, [1] risky).
+ * Authorized requests (an allow rule, an approved kernel pair) are always
+ * let through. Layout mirrored by src/guard.rs (KmodMatrix).
+ */
+struct kmod_matrix {
+	__u8 enabled;
+	__u8 user_priv[2];
+	__u8 user_unpriv[2];
+	__u8 kernel_internal[2];
+	__u8 kernel_handoff[2];
+	__u8 kernel_unknown[2];
+	__u8 reserved[5];
+};
+
+_Static_assert(sizeof(struct kmod_matrix) == 16, "struct kmod_matrix layout changed");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct kmod_matrix);
+} kmod_matrix SEC(".maps");
+
+/* Risky module names: exact names and prefixes (longest-prefix match). */
+struct mod_prefix {
+	__u32 prefixlen;
+	char name[MODULE_NAME_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 256);
+	__type(key, struct mod_prefix);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+} kmod_risky SEC(".maps");
+
+/* Kernel functions that serve user requests (origin H), by address. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u64);
+	__type(value, __u8);
+} kmod_handoff SEC(".maps");
+
+/* Approved (kernel function, module) pairs; an all-zero name approves any
+ * module for that function. */
+struct kpair {
+	__u64 kfunc;
+	char module[MODULE_NAME_LEN];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, struct kpair);
+	__type(value, __u8);
+} kmod_kernel_ok SEC(".maps");
+
+/* Load and executor stages (ADR 0005). Layout mirrored by src/guard.rs. */
+struct load_cfg {
+	/* Module file outside the trusted tree, or writable by others. */
+	__u8 integrity;
+	/* Module named by an active shield. */
+	__u8 blocked;
+	/* Usermode-helper exec of a file not owned by root or writable by
+	 * others (the modprobe_path overwrite). */
+	__u8 executor;
+	__u8 reserved[5];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct load_cfg);
+} load_cfg SEC(".maps");
+
+/* Modules blocked by active shields, by module name ('_' for '-'). */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, char[MODULE_NAME_LEN]);
+	__type(value, __u8);
+} blocked_modules SEC(".maps");
+
+/*
+ * Per-CPU scratch event for decisions that depend on the path walk. A full
+ * ring buffer must not decide them, or flooding it with events would open
+ * the gates; the event is copied out afterwards, and lost if it does not
+ * fit.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct guard_event);
+} scratch SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 256 * 1024);
@@ -244,6 +413,20 @@ struct identity {
 	__u32 exe_gen;
 	__u32 euid;
 };
+
+/*
+ * The verdict as a constant return. The barrier keeps the compiler from
+ * turning `deny ? -EPERM : 0` into a negation of a 0/1 value, which the
+ * 6.12+ verifier cannot bound when it checks that LSM programs return a
+ * value in [-4095, 0].
+ */
+static __always_inline int verdict(int deny)
+{
+	asm volatile("" : "+r"(deny));
+	if (deny)
+		return -EPERM;
+	return 0;
+}
 
 static __always_inline void caller_load(struct caller *c)
 {
@@ -355,29 +538,72 @@ static __always_inline int allowlisted(__u8 hook, __u32 family, const union modu
 	return set_allows(&key, id);
 }
 
-/*
- * Walks the executable's dentries up to the root of the mount namespace,
- * crossing mount points, and stores the names leaf first. Bounded and fully
- * unrolled. The result is relative to the caller's mount namespace; userspace
- * accepts it only if the file at that path has the event's key.
- */
-static __always_inline void exe_path_fill(struct guard_event *e)
+static __always_inline int name_is(struct dentry *d, const char *want, __u32 want_len)
 {
-	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-	struct file *exe = BPF_CORE_READ(task, mm, exe_file);
-	struct dentry *d, *parent, *mnt_root;
-	struct mount *m, *mp;
-	const unsigned char *name;
-	__u32 n = 0, len;
+	char buf[8] = {};
 	int i;
 
-	if (!exe)
-		return;
-	d = BPF_CORE_READ(exe, f_path.dentry);
-	m = container_of(BPF_CORE_READ(exe, f_path.mnt), struct mount, mnt);
+	if (!d || BPF_CORE_READ(d, d_name.len) != want_len)
+		return 0;
+	bpf_probe_read_kernel_str(buf, sizeof(buf), BPF_CORE_READ(d, d_name.name));
+#pragma clang loop unroll(full)
+	for (i = 0; i < 8; i++) {
+		if (i >= want_len)
+			break;
+		if (buf[i] != want[i])
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * Walks a file's dentries up to the root of the mount namespace, crossing
+ * mount points. Stores up to PATH_COMPONENTS names, leaf first, and checks
+ * every level on the way: owner root, not writable by group or others
+ * (PATH_UNTRUSTED_*), and whether the walk ends at /lib/modules or
+ * /usr/lib/modules (PATH_MODULE_TREE). Names are relative to the caller's
+ * mount namespace; userspace accepts a path only if the file there has the
+ * event's key.
+ *
+ * A global (non-static, not inlined) function: the verifier checks it once,
+ * on its own, instead of again inside every program and branch that calls
+ * it. Inlined, it pushed kernel_module_request past the complexity limit of
+ * the 5.15 and 6.1 verifiers (E2BIG). `fileptr` is a plain number because
+ * global functions cannot take kernel pointers before 6.x.
+ */
+__attribute__((noinline)) int path_fill(struct guard_event *e, __u64 fileptr)
+{
+	struct file *f = (struct file *)fileptr;
+	struct dentry *d, *parent, *mnt_root, *t0 = 0, *t1 = 0, *t2 = 0;
+	struct mount *m, *mp;
+	const unsigned char *name;
+	struct inode *ino;
+	__u32 n = 0, len, uid, crossed = 0;
+	__u16 mode;
+	int i;
+
+	if (!e)
+		return 0;
+	e->path_depth = 0;
+	e->path_flags = 0;
+	if (!f)
+		return 0;
+	d = BPF_CORE_READ(f, f_path.dentry);
+	m = container_of(BPF_CORE_READ(f, f_path.mnt), struct mount, mnt);
 
 #pragma clang loop unroll(full)
-	for (i = 0; i < PATH_COMPONENTS + PATH_MOUNTS; i++) {
+	for (i = 0; i < PATH_WALK + PATH_MOUNTS; i++) {
+		/* A mountpoint's own inode is hidden under the mount and plays
+		 * no part in resolving the path; the mounted root, checked one
+		 * step earlier, does. */
+		if (!crossed) {
+			ino = BPF_CORE_READ(d, d_inode);
+			uid = BPF_CORE_READ(ino, i_uid.val);
+			mode = BPF_CORE_READ(ino, i_mode);
+			if (uid != 0 || (mode & 0022))
+				e->path_flags |= i == 0 ? PATH_UNTRUSTED_FILE : PATH_UNTRUSTED_DIR;
+		}
+		crossed = 0;
 		mnt_root = BPF_CORE_READ(m, mnt.mnt_root);
 		parent = BPF_CORE_READ(d, d_parent);
 		if (d == mnt_root || d == parent) {
@@ -388,40 +614,108 @@ static __always_inline void exe_path_fill(struct guard_event *e)
 			}
 			d = BPF_CORE_READ(m, mnt_mountpoint);
 			m = mp;
+			crossed = 1;
 			continue;
 		}
-		if (n >= PATH_COMPONENTS) {
+		if (n < PATH_COMPONENTS) {
+			name = BPF_CORE_READ(d, d_name.name);
+			len = BPF_CORE_READ(d, d_name.len);
+			if (len >= PATH_NAME_LEN)
+				e->path_flags |= PATH_NAME_CUT;
+			bpf_probe_read_kernel_str(e->path[n], PATH_NAME_LEN, name);
+		} else {
 			e->path_flags |= PATH_TOO_DEEP;
-			break;
 		}
-		name = BPF_CORE_READ(d, d_name.name);
-		len = BPF_CORE_READ(d, d_name.len);
-		if (len >= PATH_NAME_LEN)
-			e->path_flags |= PATH_NAME_CUT;
-		bpf_probe_read_kernel_str(e->path[n], PATH_NAME_LEN, name);
+		t2 = t1;
+		t1 = t0;
+		t0 = d;
 		n++;
 		d = parent;
 	}
-	if (!(e->path_flags & PATH_COMPLETE))
+	if (!(e->path_flags & PATH_COMPLETE)) {
 		e->path_flags |= PATH_TOO_DEEP;
-	e->path_depth = n;
+	} else if ((name_is(t0, "usr", 3) && name_is(t1, "lib", 3) && name_is(t2, "modules", 7)) ||
+		   (name_is(t0, "lib", 3) && name_is(t1, "modules", 7))) {
+		e->path_flags |= PATH_MODULE_TREE;
+	}
+	e->path_depth = n < PATH_COMPONENTS ? n : PATH_COMPONENTS;
+	return 0;
 }
 
-/* Reserves and pre-fills an event; the caller adds hook details and submits. */
-static __always_inline struct guard_event *event_start(const struct caller *c, const struct identity *id,
-							__u8 kind, __u8 hook, __u8 tier, __u8 action,
-							__u8 allowed)
+/*
+ * Who is behind the operation (ADR 0005): kernel thread or not, the kernel
+ * function a kernel thread runs, and whether the credentials could load a
+ * module directly. Kernel threads run with the kernel's full credentials,
+ * so for them the capability bits say nothing about the origin.
+ */
+struct origin_facts {
+	__u64 caps;
+	__u64 kfunc;
+	__u8 flags;
+};
+
+static __always_inline void origin_read(struct origin_facts *of)
 {
-	struct guard_event *e = bpf_ringbuf_reserve(&guard_events, sizeof(*e), 0);
-	__u32 zero = 0;
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	const struct cred *cred = BPF_CORE_READ(task, cred);
+	unsigned int flags = BPF_CORE_READ(task, flags);
+	struct kthread *k;
+	struct worker *w;
 
-	if (!e) {
-		__u64 *lost = bpf_map_lookup_elem(&guard_dropped, &zero);
-
-		if (lost)
-			__sync_fetch_and_add(lost, 1);
-		return 0;
+	/* kernel_cap_t is u32[2] before 6.3 and u64 after: same 8 bytes. */
+	bpf_core_read(&of->caps, sizeof(of->caps), &cred->cap_effective);
+	if (BPF_CORE_READ(cred, user_ns, level) == 0) {
+		of->flags |= OR_INIT_USERNS;
+		if (of->caps & (1ULL << CAP_SYS_MODULE))
+			of->flags |= OR_CAP_SYS_MODULE;
 	}
+	if (!(flags & PF_KTHREAD))
+		return;
+	of->flags |= OR_KTHREAD;
+	/* struct kthread hangs off worker_private since 5.17, off
+	 * set_child_tid before. */
+	if (bpf_core_field_exists(task->worker_private))
+		k = BPF_CORE_READ(task, worker_private);
+	else
+		k = (struct kthread *)BPF_CORE_READ(task, set_child_tid);
+	if (!k)
+		return;
+	if (flags & PF_WQ_WORKER) {
+		of->flags |= OR_WQ_WORKER;
+		w = BPF_CORE_READ(k, data);
+		if (w)
+			of->kfunc = (__u64)BPF_CORE_READ(w, current_func);
+	} else if (bpf_core_field_exists(k->threadfn)) {
+		of->kfunc = (__u64)BPF_CORE_READ(k, threadfn);
+	}
+}
+
+static __always_inline void origin_fill(struct guard_event *e)
+{
+	struct origin_facts of = {};
+
+	origin_read(&of);
+	e->origin = of.flags;
+	e->cap_effective = of.caps;
+	e->kfunc = of.kfunc;
+}
+
+static __always_inline void event_lost(void)
+{
+	__u32 zero = 0;
+	__u64 *lost = bpf_map_lookup_elem(&guard_dropped, &zero);
+
+	if (lost)
+		__sync_fetch_and_add(lost, 1);
+}
+
+/* Fills the common part of an event. */
+static __always_inline void event_fill(struct guard_event *e, const struct caller *c,
+				       const struct identity *id, __u8 kind, __u8 hook, __u8 tier,
+				       __u8 action, __u8 allowed)
+{
+	struct task_struct *task;
+
 	__builtin_memset(e, 0, sizeof(*e));
 	e->exe_ino = id->exe_ino;
 	e->exe_dev = id->exe_dev;
@@ -439,9 +733,44 @@ static __always_inline struct guard_event *event_start(const struct caller *c, c
 	e->allowed = allowed;
 	e->denied = kind == GE_DECISION && action == GA_DENY && !allowed;
 	bpf_get_current_comm(e->comm, sizeof(e->comm));
-	if (kind == GE_DECISION)
-		exe_path_fill(e);
+	if (kind == GE_DECISION) {
+		task = (struct task_struct *)bpf_get_current_task();
+		path_fill(e, (__u64)BPF_CORE_READ(task, mm, exe_file));
+		origin_fill(e);
+	}
+}
+
+/* Reserves and pre-fills an event; the caller adds hook details and submits. */
+static __always_inline struct guard_event *event_start(const struct caller *c, const struct identity *id,
+							__u8 kind, __u8 hook, __u8 tier, __u8 action,
+							__u8 allowed)
+{
+	struct guard_event *e = bpf_ringbuf_reserve(&guard_events, sizeof(*e), 0);
+
+	if (!e) {
+		event_lost();
+		return 0;
+	}
+	event_fill(e, c, id, kind, hook, tier, action, allowed);
 	return e;
+}
+
+/* The per-CPU scratch event, pre-filled. Copy it out with event_output. */
+static __always_inline struct guard_event *scratch_start(const struct caller *c, const struct identity *id,
+							  __u8 kind, __u8 hook, __u8 tier)
+{
+	__u32 zero = 0;
+	struct guard_event *e = bpf_map_lookup_elem(&scratch, &zero);
+
+	if (e)
+		event_fill(e, c, id, kind, hook, tier, GA_NONE, 0);
+	return e;
+}
+
+static __always_inline void event_output(struct guard_event *e)
+{
+	if (bpf_ringbuf_output(&guard_events, e, sizeof(*e), 0))
+		event_lost();
 }
 
 /* ---- socket_create ------------------------------------------------------ */
@@ -488,7 +817,7 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 	identity_load(&id);
 	allowed = allowlisted(GH_SOCKET_CREATE, family, &none, &id);
 	socket_event(&c, &id, GE_DECISION, tier, *action, allowed, family, type, protocol);
-	return *action == GA_DENY && !allowed ? -EPERM : 0;
+	return verdict(*action == GA_DENY && !allowed);
 }
 
 SEC("lsm/socket_create")
@@ -543,7 +872,7 @@ static __always_inline int guard_userns(__u8 tier)
 	identity_load(&id);
 	allowed = allowlisted(GH_USERNS_CREATE, 0, &none, &id);
 	userns_event(&c, &id, GE_DECISION, tier, *action, allowed);
-	return *action == GA_DENY && !allowed ? -EPERM : 0;
+	return verdict(*action == GA_DENY && !allowed);
 }
 
 SEC("lsm/userns_create")
@@ -564,22 +893,100 @@ int BPF_PROG(t1b_userns_create, const struct cred *cred, int ret)
 
 /* ---- kernel_module_request ---------------------------------------------- */
 
-static __always_inline void kmod_event(const struct caller *c, const struct identity *id, __u8 kind,
-				       __u8 tier, __u8 action, __u8 allowed, const union module_name *name)
+static __always_inline void kmod_event(void *ctx, const struct caller *c, const struct identity *id,
+				       __u8 kind, __u8 tier, __u8 action, __u8 allowed,
+				       const union module_name *name, __u8 kclass, __u8 reason)
 {
 	struct guard_event *e = event_start(c, id, kind, GH_KERNEL_MODULE_REQUEST, tier, action, allowed);
+	long n;
 
 	if (!e)
 		return;
 	__builtin_memcpy(e->name, name->c, MODULE_NAME_LEN);
+	e->kclass = kclass;
+	e->reason = reason;
+	if (kind == GE_DECISION) {
+		n = bpf_get_stack(ctx, e->stack, sizeof(e->stack), 0);
+		if (n > 0)
+			e->stack_depth = n / sizeof(__u64);
+	}
 	bpf_ringbuf_submit(e, 0);
 }
 
-static __always_inline int guard_kmod(const char *requested, __u8 tier)
+static __always_inline int module_risky(const union module_name *name)
+{
+	struct mod_prefix key = {};
+
+	key.prefixlen = MODULE_NAME_LEN * 8;
+	__builtin_memcpy(key.name, name->c, MODULE_NAME_LEN);
+	return bpf_map_lookup_elem(&kmod_risky, &key) != 0;
+}
+
+static __always_inline int kernel_pair_ok(__u64 kfunc, const union module_name *name)
+{
+	struct kpair key = {};
+
+	key.kfunc = kfunc;
+	__builtin_memcpy(key.module, name->c, MODULE_NAME_LEN);
+	if (bpf_map_lookup_elem(&kmod_kernel_ok, &key))
+		return 1;
+	__builtin_memset(key.module, 0, MODULE_NAME_LEN);
+	return bpf_map_lookup_elem(&kmod_kernel_ok, &key) != 0;
+}
+
+/*
+ * The request matrix (ADR 0005): who asks (user with or without
+ * CAP_SYS_MODULE, kernel thread by the function it runs) and what for
+ * (risky or other module). Kernel threads are judged by their function,
+ * never by their credentials, which always hold every capability.
+ */
+static __always_inline int kmod_matrix_decide(void *ctx, const struct caller *c,
+					      const union module_name *name, __u8 tier,
+					      const struct kmod_matrix *m)
+{
+	struct origin_facts of = {};
+	struct identity id = {};
+	__u8 risky, kclass, action, allowed = 0;
+
+	origin_read(&of);
+	risky = module_risky(name) ? 1 : 0;
+	identity_load(&id);
+	if (!(of.flags & OR_KTHREAD)) {
+		allowed = allowlisted(GH_KERNEL_MODULE_REQUEST, 0, name, &id);
+		if (of.flags & OR_CAP_SYS_MODULE) {
+			kclass = KC_USER_PRIV;
+			action = risky ? m->user_priv[1] : m->user_priv[0];
+		} else {
+			kclass = KC_USER_UNPRIV;
+			action = risky ? m->user_unpriv[1] : m->user_unpriv[0];
+		}
+	} else if (of.kfunc && bpf_map_lookup_elem(&kmod_handoff, &of.kfunc)) {
+		/* Not correlated with the user it serves yet: never trusted. */
+		kclass = KC_KERNEL_HANDOFF;
+		action = risky ? m->kernel_handoff[1] : m->kernel_handoff[0];
+	} else if (of.kfunc) {
+		kclass = KC_KERNEL_INTERNAL;
+		allowed = kernel_pair_ok(of.kfunc, name);
+		action = risky ? m->kernel_internal[1] : m->kernel_internal[0];
+	} else {
+		kclass = KC_KERNEL_UNKNOWN;
+		action = risky ? m->kernel_unknown[1] : m->kernel_unknown[0];
+	}
+	/* Authorized requests pass, and are recorded. */
+	if (allowed)
+		action = GA_AUDIT;
+	if (action == GA_NONE)
+		return 0;
+	kmod_event(ctx, c, &id, GE_DECISION, tier, action, allowed, name, kclass, risky ? GR_RISKY : 0);
+	return verdict(action == GA_DENY && !allowed);
+}
+
+static __always_inline int guard_kmod(void *ctx, const char *requested, __u8 tier)
 {
 	union module_name name = {};
 	struct identity id = {};
 	struct caller c = {};
+	struct kmod_matrix *m;
 	__u32 zero = 0;
 	__u8 *action;
 	__u8 allowed;
@@ -588,19 +995,26 @@ static __always_inline int guard_kmod(const char *requested, __u8 tier)
 	caller_load(&c);
 	if (caller_is(&c, c.canary_tgid)) {
 		identity_load(&id);
-		kmod_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, &name);
+		kmod_event(ctx, &c, &id, GE_CANARY, tier, GA_NONE, 0, &name, 0, 0);
 	}
+	if (!in_scope(&c))
+		return 0;
 
+	m = bpf_map_lookup_elem(&kmod_matrix, &zero);
+	if (m && m->enabled)
+		return kmod_matrix_decide(ctx, &c, &name, tier, m);
+
+	/* Without the matrix: per-name rules and a default (learning, lab). */
 	action = bpf_map_lookup_elem(&kmod_rules, name.c);
 	if (!action)
 		action = bpf_map_lookup_elem(&kmod_default, &zero);
-	if (!action || *action == GA_NONE || !in_scope(&c))
+	if (!action || *action == GA_NONE)
 		return 0;
 
 	identity_load(&id);
 	allowed = allowlisted(GH_KERNEL_MODULE_REQUEST, 0, &name, &id);
-	kmod_event(&c, &id, GE_DECISION, tier, *action, allowed, &name);
-	return *action == GA_DENY && !allowed ? -EPERM : 0;
+	kmod_event(ctx, &c, &id, GE_DECISION, tier, *action, allowed, &name, 0, 0);
+	return verdict(*action == GA_DENY && !allowed);
 }
 
 SEC("lsm/kernel_module_request")
@@ -608,7 +1022,7 @@ int BPF_PROG(t1_kernel_module_request, char *kmod_name, int ret)
 {
 	if (ret)
 		return ret;
-	return guard_kmod(kmod_name, GT_T1);
+	return guard_kmod(ctx, kmod_name, GT_T1);
 }
 
 SEC("fmod_ret/security_kernel_module_request")
@@ -616,7 +1030,184 @@ int BPF_PROG(t1b_kernel_module_request, char *kmod_name, int ret)
 {
 	if (ret)
 		return ret;
-	return guard_kmod(kmod_name, GT_T1B);
+	return guard_kmod(ctx, kmod_name, GT_T1B);
+}
+
+/* ---- kernel_read_file (module load stage) -------------------------------- */
+
+static __always_inline void simple_canary(const struct caller *c, __u8 hook, __u8 tier)
+{
+	struct identity id = {};
+	struct guard_event *e;
+
+	identity_load(&id);
+	e = event_start(c, &id, GE_CANARY, hook, tier, GA_NONE, 0);
+	if (e)
+		bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * Module loads come with READING_MODULE, and on 7.x compressed modules
+ * the kernel decompresses itself come with READING_MODULE_COMPRESSED.
+ * Filtering on the first alone would let every .ko.zst through. CO-RE
+ * resolves the second only where it exists.
+ */
+static __always_inline int module_read(int id)
+{
+	if (id == READING_MODULE)
+		return 1;
+	if (bpf_core_enum_value_exists(enum kernel_read_file_id, READING_MODULE_COMPRESSED) &&
+	    id == bpf_core_enum_value(enum kernel_read_file_id, READING_MODULE_COMPRESSED))
+		return 1;
+	return 0;
+}
+
+/* Module name from the file name: up to the first '.', '-' read as '_'. */
+static __always_inline void module_name_from_leaf(struct guard_event *e)
+{
+	char ch;
+	int i;
+
+#pragma clang loop unroll(full)
+	for (i = 0; i < PATH_NAME_LEN; i++) {
+		ch = e->path[0][i];
+		if (ch == 0 || ch == '.')
+			break;
+		e->name[i] = ch == '-' ? '_' : ch;
+	}
+}
+
+/*
+ * Integrity first, then shields (ADR 0005, load stage). A module file is
+ * trusted when the whole walk is owned by root, writable by no one else,
+ * and ends at /lib/modules or /usr/lib/modules. The cryptographic signature
+ * stays the kernel's job (module.sig_enforce).
+ */
+static __always_inline int guard_modload(struct file *file, int id, __u8 tier)
+{
+	struct identity ident = {};
+	struct caller c = {};
+	struct load_cfg *cfg;
+	struct guard_event *e;
+	__u64 fileptr = 0;
+	__u32 zero = 0;
+	__u8 reason = 0, action = GA_NONE;
+
+	if (!module_read(id))
+		return 0;
+	caller_load(&c);
+	if (caller_is(&c, c.canary_tgid))
+		simple_canary(&c, GH_KERNEL_READ_FILE, tier);
+	cfg = bpf_map_lookup_elem(&load_cfg, &zero);
+	if (!cfg || (cfg->integrity == GA_NONE && cfg->blocked == GA_NONE) || !in_scope(&c))
+		return 0;
+
+	identity_load(&ident);
+	e = scratch_start(&c, &ident, GE_DECISION, GH_KERNEL_READ_FILE, tier);
+	if (!e)
+		return 0;
+	/* The hook argument is a typed pointer, which a global function may
+	 * not take: copy it out as a plain number. */
+	bpf_probe_read_kernel(&fileptr, sizeof(fileptr), &file);
+	path_fill(e, fileptr);
+	module_name_from_leaf(e);
+	if (!(e->path_flags & PATH_COMPLETE) || !(e->path_flags & PATH_MODULE_TREE) ||
+	    (e->path_flags & (PATH_UNTRUSTED_FILE | PATH_UNTRUSTED_DIR)))
+		reason |= GR_UNTRUSTED;
+	if (bpf_map_lookup_elem(&blocked_modules, e->name))
+		reason |= GR_BLOCKED;
+	if (reason & GR_BLOCKED)
+		action = cfg->blocked;
+	if ((reason & GR_UNTRUSTED) && (action != GA_DENY))
+		action = cfg->integrity;
+	/* Trusted, unblocked loads are recorded only while auditing. */
+	if (!reason && cfg->integrity == GA_AUDIT)
+		action = GA_AUDIT;
+	if (action == GA_NONE)
+		return 0;
+	e->action = action;
+	e->reason = reason;
+	e->denied = action == GA_DENY;
+	event_output(e);
+	return verdict(action == GA_DENY);
+}
+
+SEC("lsm/kernel_read_file")
+int BPF_PROG(t1_kernel_read_file, struct file *file, enum kernel_read_file_id id, bool contents, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_modload(file, id, GT_T1);
+}
+
+SEC("fmod_ret/security_kernel_read_file")
+int BPF_PROG(t1b_kernel_read_file, struct file *file, enum kernel_read_file_id id, bool contents, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_modload(file, id, GT_T1B);
+}
+
+/* ---- bprm_check_security (executor stage) -------------------------------- */
+
+/*
+ * Execs the kernel starts through its usermode helper (modprobe for module
+ * autoload, core dump pipes, request-key...) run in a task with no mm yet;
+ * real kernel threads never exec. The executed file must be owned by root and
+ * not writable by others: overwriting modprobe_path with an attacker's file,
+ * the usual last step of a kernel exploit, then fails. Usermode-helper execs
+ * belong to no lab scope, so this check ignores the scope.
+ */
+static __always_inline int guard_exec(struct linux_binprm *bprm, __u8 tier)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct identity ident = {};
+	struct caller c = {};
+	struct load_cfg *cfg;
+	struct guard_event *e;
+	__u32 zero = 0;
+	__u8 untrusted;
+
+	caller_load(&c);
+	if (caller_is(&c, c.canary_tgid))
+		simple_canary(&c, GH_BPRM_CHECK, tier);
+	/* Only execs from a task without an mm: before 5.19 the helper is
+	 * still a kernel thread (PF_KTHREAD) at this point, so that flag must
+	 * not be used to tell it apart. tgid 1 is init's first exec. */
+	if (BPF_CORE_READ(task, mm) || c.tgid == 1)
+		return 0;
+	cfg = bpf_map_lookup_elem(&load_cfg, &zero);
+	if (!cfg || cfg->executor == GA_NONE)
+		return 0;
+
+	identity_load(&ident);
+	e = scratch_start(&c, &ident, GE_DECISION, GH_BPRM_CHECK, tier);
+	if (!e)
+		return 0;
+	path_fill(e, (__u64)BPF_CORE_READ(bprm, file));
+	bpf_probe_read_kernel_str(e->name, sizeof(e->name), BPF_CORE_READ(bprm, filename));
+	untrusted = (e->path_flags & PATH_UNTRUSTED_FILE) ? 1 : 0;
+	e->action = cfg->executor;
+	e->reason = untrusted ? GR_UNTRUSTED : 0;
+	e->denied = untrusted && cfg->executor == GA_DENY;
+	event_output(e);
+	return verdict(e->denied);
+}
+
+SEC("lsm/bprm_check_security")
+int BPF_PROG(t1_bprm_check, struct linux_binprm *bprm, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_exec(bprm, GT_T1);
+}
+
+SEC("fmod_ret/security_bprm_check")
+int BPF_PROG(t1b_bprm_check, struct linux_binprm *bprm, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_exec(bprm, GT_T1B);
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

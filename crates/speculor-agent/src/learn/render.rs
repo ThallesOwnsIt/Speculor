@@ -139,7 +139,51 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
             }
         }
     }
-    if candidates.is_empty() {
+    let kernel = learner.kernel_requests();
+    if !kernel.is_empty() {
+        let _ = writeln!(
+            s,
+            "\n# ==== Requests by kernel threads (ADR 0005)\n\
+             # Allow rules cannot name a kernel thread. These feed the request matrix:\n\
+             # internal functions may be allowed per (function, module); handoff and\n\
+             # unknown origins are never trusted as internal."
+        );
+        for k in &kernel {
+            let _ = writeln!(
+                s,
+                "#   {}: {}, {}x, {} to {}",
+                k.op.describe(),
+                k.origin.describe(),
+                k.count,
+                names::utc(k.first_seen),
+                names::utc(k.last_seen)
+            );
+            if !k.call_chain.is_empty() {
+                let _ = writeln!(s, "#     through {}", k.call_chain.join(" <- "));
+            }
+        }
+    }
+    let stages = learner.stage_observations();
+    if !stages.is_empty() {
+        let _ = writeln!(
+            s,
+            "\n# ==== Module loads and usermode-helper execs (ADR 0005 load and executor stages)"
+        );
+        for o in &stages {
+            let _ = writeln!(
+                s,
+                "#   {}: {}x, {}{}",
+                o.op.describe(),
+                o.count,
+                super::stage_verdict(o.reason),
+                o.file_path
+                    .as_ref()
+                    .map(|p| format!(", file {}", p.display()))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    if candidates.is_empty() && kernel.is_empty() && stages.is_empty() {
         let _ = writeln!(s, "\n# Nothing audited was used during this session.");
     }
     s
@@ -192,6 +236,40 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
         }
     }
 
+    let kernel = learner.kernel_requests();
+    if !kernel.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nRequests by kernel threads (no allow rule can name them; ADR 0005)"
+        );
+        for k in &kernel {
+            let _ = writeln!(
+                s,
+                "  {:>6}x  {}  [{}]",
+                k.count,
+                k.op.describe(),
+                k.origin.describe()
+            );
+            if !k.call_chain.is_empty() {
+                let _ = writeln!(s, "           through {}", k.call_chain.join(" <- "));
+            }
+        }
+    }
+
+    let stages = learner.stage_observations();
+    if !stages.is_empty() {
+        let _ = writeln!(s, "\nModule loads and usermode-helper execs (ADR 0005)");
+        for o in &stages {
+            let _ = writeln!(
+                s,
+                "  {:>6}x  {}  [{}]",
+                o.count,
+                o.op.describe(),
+                super::stage_verdict(o.reason)
+            );
+        }
+    }
+
     // What was audited but never used: candidates for cutting outright.
     let used_families: Vec<u32> = candidates
         .iter()
@@ -217,7 +295,8 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
     }
     for hook in [Hook::UsernsCreate, Hook::KernelModuleRequest] {
         let loaded = session.tiers.iter().any(|(h, _)| *h == hook);
-        let used = candidates.iter().any(|c| c.spec.hook == hook);
+        let used = candidates.iter().any(|c| c.spec.hook == hook)
+            || kernel.iter().any(|k| k.op.hook == hook);
         if loaded && !used {
             unused.push(hook.name());
         }

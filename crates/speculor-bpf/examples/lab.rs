@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use speculor_bpf::guard::{
-    AF_ALG, AF_ECONET, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, SelfTest, Tier,
-    hook_in_kernel, kernel_dev_to_user, select_tiers,
+    AF_ALG, AF_ECONET, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, LoadPolicy,
+    REASON_BLOCKED, REASON_UNTRUSTED, SelfTest, Tier, hook_in_kernel, kernel_dev_to_user,
+    select_tiers,
 };
 
 const EPERM: i32 = 1;
@@ -223,6 +224,11 @@ fn run_forced(hook: Hook, tier: Tier, btf: Option<&libbpf_rs::btf::Btf<'_>>) -> 
         Hook::SocketCreate => socket_checks(&mut guard, &mut c, me),
         Hook::UsernsCreate => userns_checks(&mut guard, &mut c),
         Hook::KernelModuleRequest => kmod_checks(&mut guard, &mut c, me),
+        Hook::KernelReadFile => modload_checks(&mut guard, &mut c),
+        Hook::BprmCheck => c.skip(
+            "executor: untrusted usermode-helper exec refused",
+            "changes kernel.modprobe, so only scripts/vm-matrix.sh runs it",
+        ),
     }
     match guard.dropped() {
         Ok(0) => {}
@@ -385,6 +391,161 @@ fn kmod_checks(guard: &mut Guard, c: &mut Checks, me: u32) {
         if !unloaded {
             println!("  note: could not unload {module}; run `modprobe -r {module}`");
         }
+    }
+}
+
+/// Asks the kernel to load `path` as a module; returns the errno (0 = ok).
+#[allow(unsafe_code)]
+fn finit(path: &std::path::Path) -> i32 {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = std::fs::File::open(path) else {
+        return -1;
+    };
+    // SAFETY: the descriptor is open and the parameter string is a valid C
+    // string; nothing of ours is written.
+    let rc = unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), c"".as_ptr(), 0) };
+    if rc == 0 {
+        0
+    } else {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    }
+}
+
+fn modprobe(module: &str) -> bool {
+    Command::new("modprobe")
+        .arg(module)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Load stage (ADR 0005): integrity gate and shield blocks.
+fn modload_checks(guard: &mut Guard, c: &mut Checks) {
+    // A file in the temp directory is outside the module tree (and is not a
+    // module, so the kernel refuses it anyway): only the gate's verdict
+    // differs. Empty files are refused before the hook runs.
+    let path = std::env::temp_dir().join(format!("speculor-lab-{}.ko", std::process::id()));
+    if std::fs::write(&path, b"speculor lab: not a kernel module\n").is_err() {
+        c.skip(
+            "integrity: untrusted module file refused",
+            "cannot create a temp file",
+        );
+        return;
+    }
+    let gate = |integrity, blocked| LoadPolicy {
+        integrity,
+        blocked,
+        executor: Action::None,
+    };
+    let _ = guard.set_load_policy(&gate(Action::Deny, Action::None));
+    let errno = finit(&path);
+    let events = decisions(guard, Hook::KernelReadFile);
+    c.check(
+        "integrity: module file outside the trusted tree refused",
+        errno == EPERM
+            && events
+                .iter()
+                .any(|e| e.denied && e.reason & REASON_UNTRUSTED != 0),
+        format!("finit_module errno {errno}"),
+    );
+    let _ = guard.set_load_policy(&gate(Action::Audit, Action::None));
+    let errno = finit(&path);
+    let events = decisions(guard, Hook::KernelReadFile);
+    c.check(
+        "audit: the same file reported, not refused by the guard",
+        errno != EPERM
+            && events
+                .iter()
+                .any(|e| !e.denied && e.reason & REASON_UNTRUSTED != 0),
+        format!("finit_module errno {errno}"),
+    );
+    let _ = std::fs::remove_file(&path);
+
+    // A real module from the tree: blocked by a shield, then allowed.
+    let Some((_, module)) = tcp_cc_candidate() else {
+        c.skip(
+            "shield: module load blocked",
+            "no unloaded TCP congestion-control module available",
+        );
+        let _ = guard.set_load_policy(&LoadPolicy::OFF);
+        return;
+    };
+    let _ = guard.set_load_policy(&gate(Action::Deny, Action::Deny));
+    let _ = guard.set_blocked_modules(&[module.as_str()]);
+    let loaded = modprobe(&module);
+    let events = decisions(guard, Hook::KernelReadFile);
+    if events.is_empty() && loaded {
+        c.skip(
+            &format!("shield: load of {module} blocked"),
+            "modprobe did not use finit_module (compressed module the kernel cannot decompress)",
+        );
+    } else {
+        c.check(
+            &format!("shield: load of {module} blocked"),
+            !loaded
+                && !module_loaded(&module)
+                && events
+                    .iter()
+                    .any(|e| e.denied && e.reason & REASON_BLOCKED != 0 && e.module == module),
+            "",
+        );
+    }
+    let _ = guard.set_blocked_modules(&[]);
+    // Where the module really lives decides what the gate must do: VM labs
+    // on downloaded kernels serve modules from a tree the user owns.
+    let file = Command::new("modinfo")
+        .args(["-F", "filename", &module])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .and_then(|f| std::fs::canonicalize(f).ok());
+    let trusted_tree = file.as_ref().is_some_and(|f| {
+        (f.starts_with("/lib/modules") || f.starts_with("/usr/lib/modules"))
+            && f.ancestors()
+                .all(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0))
+    });
+    let loaded = modprobe(&module);
+    let events = decisions(guard, Hook::KernelReadFile);
+    let detail: Vec<String> = events
+        .iter()
+        .filter(|e| e.denied)
+        .map(|e| {
+            format!(
+                "denied: reason {:#x}, path flags {:#x}, path {:?}",
+                e.reason, e.path_flags, e.exe_path
+            )
+        })
+        .collect();
+    if trusted_tree {
+        c.check(
+            &format!("integrity: {module} from the module tree loads"),
+            loaded && module_loaded(&module) && events.iter().all(|e| !e.denied),
+            detail.join("; "),
+        );
+    } else {
+        c.check(
+            &format!("integrity: {module} from an untrusted tree refused"),
+            !loaded
+                && !module_loaded(&module)
+                && events
+                    .iter()
+                    .any(|e| e.denied && e.reason & REASON_UNTRUSTED != 0),
+            format!(
+                "the lab serves modules from {} (not root-owned under /lib/modules)",
+                file.as_ref()
+                    .map_or("?".into(), |f| f.display().to_string())
+            ),
+        );
+    }
+    let _ = guard.set_load_policy(&LoadPolicy::OFF);
+    if module_loaded(&module)
+        && !Command::new("modprobe")
+            .args(["-r", &module])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        println!("  note: could not unload {module}; run `modprobe -r {module}`");
     }
 }
 

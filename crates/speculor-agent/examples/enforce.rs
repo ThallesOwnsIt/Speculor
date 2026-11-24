@@ -160,6 +160,8 @@ fn apply(guard: &mut Guard, rules: &[AllowRule]) -> Result<(), String> {
             }
             Hook::UsernsCreate => ok(guard.set_userns(Action::Deny))?,
             Hook::KernelModuleRequest => ok(guard.set_module_default(Action::Deny))?,
+            // Load and executor stages have their own policy; off here.
+            Hook::KernelReadFile | Hook::BprmCheck => {}
         }
     }
     Ok(())

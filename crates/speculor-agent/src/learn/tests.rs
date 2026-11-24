@@ -3,7 +3,8 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
-use speculor_bpf::guard::{AF_ALG, Tier, user_dev_to_kernel};
+use speculor_bpf::guard::{AF_ALG, Origin, Tier, user_dev_to_kernel};
+use speculor_bpf::ksyms::Ksyms;
 
 /// An audit event as the kernel would report it for the file at `exe`.
 fn event(hook: Hook, exe: &Path, tgid: u32, euid: u32, cgroup_id: u64) -> Option<GuardEvent> {
@@ -40,6 +41,14 @@ fn event(hook: Hook, exe: &Path, tgid: u32, euid: u32, cgroup_id: u64) -> Option
             String::new()
         },
         exe_path: None,
+        origin: Origin {
+            init_userns: true,
+            ..Origin::default()
+        },
+        stack: vec![],
+        kclass: None,
+        reason: 0,
+        path_flags: 0,
     })
 }
 
@@ -225,8 +234,141 @@ fn kernel_threads_are_labelled() {
         cgroup_path: None,
         first_seen: UNIX_EPOCH,
         last_seen: UNIX_EPOCH,
+        origin: OriginClass::KernelUnknown,
+        call_chain: vec![],
+        kfunc: 0,
+        kthread: true,
+        stack: vec![],
+        reason: 0,
+        file_path: None,
     };
     let (exe, note) = exe_for(&o);
     assert!(exe.is_none());
     assert!(note.unwrap().contains("kernel thread"));
+}
+
+const KSYMS: &str = "\
+ffffffff81000000 T bpf_trampoline_6442
+ffffffff81001000 T security_kernel_module_request
+ffffffff81002000 T __request_module
+ffffffff81003000 T __sys_socket
+ffffffff81004000 T do_syscall_64
+ffffffff81005000 t cryptomgr_probe
+ffffffff81006000 T process_one_work
+ffffffff81007000 t some_driver_work
+";
+
+fn kthread_event(kfunc: u64, worker: bool) -> GuardEvent {
+    let env = Path::new("/usr/bin/env");
+    let mut e = event(Hook::KernelModuleRequest, env, GONE, 0, NO_CGROUP).unwrap();
+    e.exe_ino = 0;
+    e.exe_gen = 0;
+    e.exe_stat_dev = 0;
+    e.fs_magic = 0;
+    e.origin = Origin {
+        kthread: true,
+        wq_worker: worker,
+        init_userns: true,
+        cap_sys_module: true,
+        cap_effective: u64::MAX,
+        kfunc,
+    };
+    e
+}
+
+#[test]
+fn kernel_thread_origins_are_classified() {
+    let k = Ksyms::parse(KSYMS);
+    assert_eq!(
+        OriginClass::of(true, true, k.name(0xffff_ffff_8100_5000)),
+        OriginClass::KernelHandoff {
+            function: "cryptomgr_probe".into()
+        },
+        "a function that serves user requests is not trusted internal work"
+    );
+    assert_eq!(
+        OriginClass::of(true, true, k.name(0xffff_ffff_8100_7010)),
+        OriginClass::KernelInternal {
+            function: "some_driver_work".into()
+        }
+    );
+    assert_eq!(
+        OriginClass::of(true, true, None),
+        OriginClass::KernelUnknown
+    );
+    assert_eq!(
+        OriginClass::of(false, true, None),
+        OriginClass::User { privileged: true }
+    );
+}
+
+#[test]
+fn kernel_threads_feed_the_matrix_not_allow_rules() {
+    let Some(_) = event(
+        Hook::KernelModuleRequest,
+        Path::new("/usr/bin/env"),
+        GONE,
+        0,
+        NO_CGROUP,
+    ) else {
+        return;
+    };
+    let mut l = Learner::default().with_ksyms(Ksyms::parse(KSYMS));
+    let mut e = kthread_event(0xffff_ffff_8100_5000, false);
+    e.stack = vec![
+        0xffff_ffff_8100_0010,
+        0xffff_ffff_8100_1010,
+        0xffff_ffff_8100_2010,
+        0xffff_ffff_8100_5020,
+    ];
+    l.record(&e, UNIX_EPOCH);
+    l.record(&kthread_event(0, true), UNIX_EPOCH);
+    assert!(
+        l.candidates().is_empty(),
+        "no allow rule can name a kernel thread"
+    );
+    let k = l.kernel_requests();
+    assert_eq!(k.len(), 2);
+    let handoff = k
+        .iter()
+        .find(|k| matches!(k.origin, OriginClass::KernelHandoff { .. }))
+        .unwrap();
+    assert_eq!(handoff.call_chain, vec!["cryptomgr_probe+0x20".to_string()]);
+    assert!(k.iter().any(|k| k.origin == OriginClass::KernelUnknown));
+}
+
+#[test]
+fn privileged_requesters_and_call_chains_are_noted() {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    if !eligible(&env) {
+        return;
+    }
+    let mut e = event(Hook::KernelModuleRequest, &env, GONE, 0, NO_CGROUP).unwrap();
+    e.exe_path = Some(env.clone());
+    e.origin.cap_sys_module = true;
+    e.stack = vec![
+        0xffff_ffff_8100_1010,
+        0xffff_ffff_8100_2010,
+        0xffff_ffff_8100_3010,
+        0xffff_ffff_8100_4010,
+    ];
+    let mut l = Learner::default().with_ksyms(Ksyms::parse(KSYMS));
+    l.record(&e, UNIX_EPOCH);
+    let c = l.candidates();
+    assert_eq!(c.len(), 1);
+    let notes = c[0].notes.join(" | ");
+    assert!(notes.contains("CAP_SYS_MODULE"), "{notes}");
+    assert!(
+        notes.contains("__sys_socket+0x10 <- do_syscall_64+0x10"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn call_chains_drop_addresses_no_symbol_covers() {
+    let k = Ksyms::parse(KSYMS);
+    // 0xffffffff8200_0000 is far past the last symbol (BPF trampoline).
+    let chain = call_chain(&[0xffff_ffff_8200_0000, 0xffff_ffff_8100_3010], &k);
+    assert_eq!(chain, vec!["__sys_socket+0x10".to_string()]);
+    assert!(call_chain(&[0x1234], &k).is_empty());
 }

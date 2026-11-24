@@ -34,7 +34,9 @@ pub const MODULE_NAME_LEN: usize = 56;
 pub const CANARY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Size of `struct guard_event` in `guard.bpf.c`.
-const EVENT_SIZE: usize = 472;
+const EVENT_SIZE: usize = 624;
+/// Kernel frames kept for `kernel_module_request` events (`STACK_FRAMES`).
+pub const STACK_FRAMES: usize = 16;
 /// Path names in an event (`PATH_COMPONENTS`, `PATH_NAME_LEN`).
 const PATH_COMPONENTS: usize = 10;
 const PATH_NAME_LEN: usize = 32;
@@ -47,13 +49,20 @@ pub enum Hook {
     SocketCreate,
     UsernsCreate,
     KernelModuleRequest,
+    /// Module loads (`READING_MODULE`): integrity gate and shield blocks
+    /// (ADR 0005, load stage).
+    KernelReadFile,
+    /// Execs started by the kernel's usermode helper (ADR 0005, executor).
+    BprmCheck,
 }
 
 impl Hook {
-    pub const ALL: [Hook; 3] = [
+    pub const ALL: [Hook; 5] = [
         Hook::SocketCreate,
         Hook::UsernsCreate,
         Hook::KernelModuleRequest,
+        Hook::KernelReadFile,
+        Hook::BprmCheck,
     ];
 
     pub fn name(self) -> &'static str {
@@ -61,7 +70,17 @@ impl Hook {
             Hook::SocketCreate => "socket_create",
             Hook::UsernsCreate => "userns_create",
             Hook::KernelModuleRequest => "kernel_module_request",
+            Hook::KernelReadFile => "kernel_read_file",
+            Hook::BprmCheck => "bprm_check_security",
         }
+    }
+
+    /// Hooks that take allow rules (ADR 0004).
+    pub fn takes_allow_rules(self) -> bool {
+        matches!(
+            self,
+            Hook::SocketCreate | Hook::UsernsCreate | Hook::KernelModuleRequest
+        )
     }
 
     fn code(self) -> u8 {
@@ -69,6 +88,8 @@ impl Hook {
             Hook::SocketCreate => 1,
             Hook::UsernsCreate => 2,
             Hook::KernelModuleRequest => 3,
+            Hook::KernelReadFile => 4,
+            Hook::BprmCheck => 5,
         }
     }
 
@@ -85,6 +106,10 @@ impl Hook {
             (Hook::UsernsCreate, Tier::T1b) => "security_create_user_ns",
             (Hook::KernelModuleRequest, Tier::T1) => "bpf_lsm_kernel_module_request",
             (Hook::KernelModuleRequest, Tier::T1b) => "security_kernel_module_request",
+            (Hook::KernelReadFile, Tier::T1) => "bpf_lsm_kernel_read_file",
+            (Hook::KernelReadFile, Tier::T1b) => "security_kernel_read_file",
+            (Hook::BprmCheck, Tier::T1) => "bpf_lsm_bprm_check_security",
+            (Hook::BprmCheck, Tier::T1b) => "security_bprm_check",
         }
     }
 
@@ -177,6 +202,191 @@ pub struct GuardEvent {
     /// check it against [`GuardEvent::exe_key`] before trusting it, and
     /// never match on it (ADR 0004).
     pub exe_path: Option<std::path::PathBuf>,
+    /// Origin facts (ADR 0005), decision events only.
+    pub origin: Origin,
+    /// Kernel return addresses that reached the hook, innermost first
+    /// (`kernel_module_request` only). Resolve with [`crate::ksyms`].
+    pub stack: Vec<u64>,
+    /// Request-matrix origin class, when the matrix decided.
+    pub kclass: Option<KmodClass>,
+    /// Why the decision was taken (`REASON_*` bits).
+    pub reason: u8,
+    /// Raw path-walk flags (`PATH_*` in `guard.bpf.c`), for diagnostics.
+    pub path_flags: u8,
+}
+
+/// The module is in the risky class (request matrix).
+pub const REASON_RISKY: u8 = 1;
+/// The file failed the integrity check (load stage, executor stage).
+pub const REASON_UNTRUSTED: u8 = 2;
+/// An active shield blocks the module (load stage).
+pub const REASON_BLOCKED: u8 = 4;
+
+/// Origin classes of the request matrix (ADR 0005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KmodClass {
+    UserPrivileged,
+    UserUnprivileged,
+    KernelInternal,
+    KernelHandoff,
+    KernelUnknown,
+}
+
+impl KmodClass {
+    fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => KmodClass::UserPrivileged,
+            2 => KmodClass::UserUnprivileged,
+            3 => KmodClass::KernelInternal,
+            4 => KmodClass::KernelHandoff,
+            5 => KmodClass::KernelUnknown,
+            _ => return None,
+        })
+    }
+}
+
+/// The request matrix (ADR 0005): the action for each unauthorized request,
+/// by origin, as `[other module, risky module]`. Authorized requests (an
+/// allow rule for a user; an approved pair for a kernel function) always
+/// pass and are recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KmodMatrix {
+    pub user_privileged: [Action; 2],
+    pub user_unprivileged: [Action; 2],
+    pub kernel_internal: [Action; 2],
+    pub kernel_handoff: [Action; 2],
+    pub kernel_unknown: [Action; 2],
+}
+
+impl KmodMatrix {
+    /// ADR 0005, enforcing.
+    pub const ENFORCE: Self = Self {
+        user_privileged: [Action::Audit, Action::Audit],
+        user_unprivileged: [Action::Deny, Action::Deny],
+        kernel_internal: [Action::Audit, Action::Deny],
+        kernel_handoff: [Action::Audit, Action::Deny],
+        kernel_unknown: [Action::Audit, Action::Deny],
+    };
+
+    /// The same cells, every denial turned into an audit.
+    pub fn observe(self) -> Self {
+        let soften =
+            |cell: [Action; 2]| cell.map(|a| if a == Action::Deny { Action::Audit } else { a });
+        Self {
+            user_privileged: soften(self.user_privileged),
+            user_unprivileged: soften(self.user_unprivileged),
+            kernel_internal: soften(self.kernel_internal),
+            kernel_handoff: soften(self.kernel_handoff),
+            kernel_unknown: soften(self.kernel_unknown),
+        }
+    }
+
+    /// `struct kmod_matrix` bytes, enabled.
+    fn encode(&self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0] = 1;
+        let cells = [
+            self.user_privileged,
+            self.user_unprivileged,
+            self.kernel_internal,
+            self.kernel_handoff,
+            self.kernel_unknown,
+        ];
+        for (i, cell) in cells.iter().enumerate() {
+            b[1 + 2 * i] = cell[0] as u8;
+            b[2 + 2 * i] = cell[1] as u8;
+        }
+        b
+    }
+}
+
+/// Load and executor stages (ADR 0005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadPolicy {
+    /// Module file outside the trusted tree, or writable by others.
+    pub integrity: Action,
+    /// Module named by an active shield.
+    pub blocked: Action,
+    /// Usermode-helper exec of a file not owned by root, or writable by
+    /// others.
+    pub executor: Action,
+}
+
+impl LoadPolicy {
+    pub const OFF: Self = Self {
+        integrity: Action::None,
+        blocked: Action::None,
+        executor: Action::None,
+    };
+    pub const ENFORCE: Self = Self {
+        integrity: Action::Deny,
+        blocked: Action::Deny,
+        executor: Action::Deny,
+    };
+    pub const AUDIT: Self = Self {
+        integrity: Action::Audit,
+        blocked: Action::Audit,
+        executor: Action::Audit,
+    };
+}
+
+/// A risky-module pattern: an exact name, or a prefix ending in `*`.
+fn risky_key(pattern: &str) -> io::Result<Vec<u8>> {
+    let (name, prefix) = match pattern.strip_suffix('*') {
+        Some(p) => (p, true),
+        None => (pattern, false),
+    };
+    if name.is_empty() && !prefix {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty module pattern",
+        ));
+    }
+    let key = module_key_allow_empty(name)?;
+    // Exact names match their terminating NUL too.
+    let bits = if prefix {
+        name.len() * 8
+    } else {
+        (name.len() + 1) * 8
+    };
+    let mut v = Vec::with_capacity(4 + MODULE_NAME_LEN);
+    v.extend_from_slice(&(bits as u32).to_ne_bytes());
+    v.extend_from_slice(&key);
+    Ok(v)
+}
+
+fn module_key_allow_empty(name: &str) -> io::Result<[u8; MODULE_NAME_LEN]> {
+    if name.is_empty() {
+        Ok([0u8; MODULE_NAME_LEN])
+    } else {
+        module_key(name)
+    }
+}
+
+/// Who is behind an operation (ADR 0005).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// A kernel thread made the request, not a user process.
+    pub kthread: bool,
+    /// The kernel thread is a workqueue worker.
+    pub wq_worker: bool,
+    /// The credentials belong to the initial user namespace.
+    pub init_userns: bool,
+    /// `CAP_SYS_MODULE` is effective in the initial user namespace: the
+    /// caller could load a module itself. Meaningless for kernel threads,
+    /// which always hold every capability.
+    pub cap_sys_module: bool,
+    pub cap_effective: u64,
+    /// Kernel threads: the work function a worker runs, or the thread
+    /// function. 0 when unknown.
+    pub kfunc: u64,
+}
+
+impl Origin {
+    /// A user process that could load modules directly (not a kernel thread).
+    pub fn privileged_user(&self) -> bool {
+        !self.kthread && self.cap_sys_module
+    }
 }
 
 impl GuardEvent {
@@ -235,7 +445,22 @@ impl GuardEvent {
             exe_gen: u32_at(128),
             exe_stat_dev: u32_at(132),
             euid: u32_at(136),
-            exe_path: exe_path(data[144], data[145], &data[152..EVENT_SIZE]),
+            exe_path: exe_path(data[144], data[145], &data[152..472]),
+            origin: Origin {
+                kthread: data[472] & 1 != 0,
+                wq_worker: data[472] & 2 != 0,
+                init_userns: data[472] & 4 != 0,
+                cap_sys_module: data[472] & 8 != 0,
+                cap_effective: u64_at(480),
+                kfunc: u64_at(488),
+            },
+            stack: (0..usize::from(data[473]).min(STACK_FRAMES))
+                .map(|i| u64_at(496 + i * 8))
+                .take_while(|&a| a != 0)
+                .collect(),
+            kclass: KmodClass::from_code(data[474]),
+            reason: data[475],
+            path_flags: data[145],
         })
     }
 }
@@ -313,6 +538,12 @@ pub struct AllowRule {
 impl AllowRule {
     /// Checks the rule against ADR 0004 and the hook's needs.
     pub fn validate(&self) -> Result<(), String> {
+        if !self.hook.takes_allow_rules() {
+            return Err(format!(
+                "{} takes no allow rules; it has its own policy (ADR 0005)",
+                self.hook.name()
+            ));
+        }
         if self.cgroup_id.is_none() && self.euid.is_none() {
             return Err(
                 "an allow rule needs a service (cgroup) or a user (euid): the executable alone \
@@ -433,6 +664,18 @@ pub fn module_key(name: &str) -> io::Result<[u8; MODULE_NAME_LEN]> {
     Ok(key)
 }
 
+/// Makes a set-like hash map (value 1) hold exactly `keys`.
+fn replace_set<M: MapCore>(map: &M, keys: Vec<Vec<u8>>) -> libbpf_rs::Result<()> {
+    let stale: Vec<Vec<u8>> = map.keys().filter(|k| !keys.contains(k)).collect();
+    for k in &keys {
+        map.update(k, &[1], MapFlags::ANY)?;
+    }
+    for k in stale {
+        map.delete(&k)?;
+    }
+    Ok(())
+}
+
 /// At most one tier per hook.
 fn validate_plan(plan: &[(Hook, Tier)]) -> io::Result<()> {
     for (i, (hook, _)) in plan.iter().enumerate() {
@@ -513,6 +756,12 @@ impl Guard {
             p.t1_kernel_module_request.set_autoload(k == Some(Tier::T1));
             p.t1b_kernel_module_request
                 .set_autoload(k == Some(Tier::T1b));
+            let r = tier_of(Hook::KernelReadFile);
+            p.t1_kernel_read_file.set_autoload(r == Some(Tier::T1));
+            p.t1b_kernel_read_file.set_autoload(r == Some(Tier::T1b));
+            let b = tier_of(Hook::BprmCheck);
+            p.t1_bprm_check.set_autoload(b == Some(Tier::T1));
+            p.t1b_bprm_check.set_autoload(b == Some(Tier::T1b));
         }
         let skel = open.load()?;
 
@@ -528,6 +777,10 @@ impl Guard {
                 (Hook::KernelModuleRequest, Tier::T1b) => {
                     p.t1b_kernel_module_request.attach_trace()
                 }
+                (Hook::KernelReadFile, Tier::T1) => p.t1_kernel_read_file.attach_lsm(),
+                (Hook::KernelReadFile, Tier::T1b) => p.t1b_kernel_read_file.attach_trace(),
+                (Hook::BprmCheck, Tier::T1) => p.t1_bprm_check.attach_lsm(),
+                (Hook::BprmCheck, Tier::T1b) => p.t1b_bprm_check.attach_trace(),
             }?;
             links.push((hook, tier, link));
         }
@@ -649,6 +902,84 @@ impl Guard {
         Ok(())
     }
 
+    /// Enables the request matrix for `kernel_module_request` (ADR 0005).
+    /// Per-name module rules and the module default stop applying.
+    pub fn set_kmod_matrix(&self, matrix: &KmodMatrix) -> libbpf_rs::Result<()> {
+        self.skel
+            .maps
+            .kmod_matrix
+            .update(&0u32.to_ne_bytes(), &matrix.encode(), MapFlags::ANY)
+    }
+
+    /// Turns the request matrix off again.
+    pub fn disable_kmod_matrix(&self) -> libbpf_rs::Result<()> {
+        self.skel
+            .maps
+            .kmod_matrix
+            .update(&0u32.to_ne_bytes(), &[0u8; 16], MapFlags::ANY)
+    }
+
+    /// Replaces the risky-module class: exact names (`net-pf-38`) and
+    /// prefixes (`nft-*`), as the kernel requests them.
+    pub fn set_risky_modules(&self, patterns: &[&str]) -> libbpf_rs::Result<()> {
+        let keys = patterns
+            .iter()
+            .map(|p| risky_key(p))
+            .collect::<io::Result<Vec<_>>>()?;
+        let map = &self.skel.maps.kmod_risky;
+        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !keys.contains(k)).collect();
+        for k in &keys {
+            map.update(k, &[1], MapFlags::ANY)?;
+        }
+        for k in stale {
+            map.delete(&k)?;
+        }
+        Ok(())
+    }
+
+    /// Kernel functions (addresses from kallsyms) that serve user requests:
+    /// their requests are never trusted as internal (origin H).
+    pub fn set_handoff_functions(&self, addrs: &[u64]) -> libbpf_rs::Result<()> {
+        replace_set(
+            &self.skel.maps.kmod_handoff,
+            addrs.iter().map(|a| a.to_ne_bytes().to_vec()).collect(),
+        )
+    }
+
+    /// Approved (kernel function, module) pairs; `None` approves any module
+    /// for that function.
+    pub fn set_kernel_approvals(&self, pairs: &[(u64, Option<&str>)]) -> libbpf_rs::Result<()> {
+        let mut keys = Vec::with_capacity(pairs.len());
+        for (addr, module) in pairs {
+            let mut k = addr.to_ne_bytes().to_vec();
+            k.extend_from_slice(&module_key_allow_empty(module.unwrap_or(""))?);
+            keys.push(k);
+        }
+        replace_set(&self.skel.maps.kmod_kernel_ok, keys)
+    }
+
+    /// Load and executor stages (ADR 0005).
+    pub fn set_load_policy(&self, policy: &LoadPolicy) -> libbpf_rs::Result<()> {
+        let mut b = [0u8; 8];
+        b[0] = policy.integrity as u8;
+        b[1] = policy.blocked as u8;
+        b[2] = policy.executor as u8;
+        self.skel
+            .maps
+            .load_cfg
+            .update(&0u32.to_ne_bytes(), &b, MapFlags::ANY)
+    }
+
+    /// Modules active shields block at load, by module name (`-` and `_`
+    /// are the same).
+    pub fn set_blocked_modules(&self, names: &[&str]) -> libbpf_rs::Result<()> {
+        let keys = names
+            .iter()
+            .map(|n| module_key(&n.replace('-', "_")).map(|k| k.to_vec()))
+            .collect::<io::Result<Vec<_>>>()?;
+        replace_set(&self.skel.maps.blocked_modules, keys)
+    }
+
     /// Waits up to `timeout` and returns every event received, including any
     /// set aside during self-tests.
     pub fn poll_events(&mut self, timeout: Duration) -> libbpf_rs::Result<Vec<GuardEvent>> {
@@ -736,6 +1067,20 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
                 }
             }
         }
+        Hook::KernelReadFile => finit_module_not_a_module(),
+        Hook::BprmCheck => {
+            // A child that execs `true`: the hook sees the exec before the
+            // child becomes `true`.
+            match Command::new("true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(_) => Ok(()),
+                Err(e) => Err(format!("cannot run `true`: {e}")),
+            }
+        }
         Hook::UsernsCreate => {
             // Runs in a child: a new user namespace changes nothing for this
             // process or anyone else, and the child exits immediately.
@@ -755,6 +1100,43 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Asks the kernel to load a small file that is not a module: the
+/// load-stage hook runs, then the kernel refuses the file. Nothing is
+/// loaded. (An empty file is refused before the hook runs.) Needs
+/// `CAP_SYS_MODULE` and fails before the hook if module loading is disabled.
+#[allow(unsafe_code)]
+fn finit_module_not_a_module() -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("speculor-canary-{}.ko", std::process::id()));
+    std::fs::write(&path, b"speculor canary: not a kernel module\n")
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let params = c"";
+    // SAFETY: the descriptor is open and `params` is a valid C string; the
+    // call reads them and writes nothing of ours.
+    let rc = unsafe { libc::syscall(libc::SYS_finit_module, file.as_raw_fd(), params.as_ptr(), 0) };
+    let err = std::io::Error::last_os_error();
+    let _ = std::fs::remove_file(&path);
+    match (rc, err.raw_os_error()) {
+        (0, _) => Err("the kernel accepted a file that is not a module".into()),
+        (_, Some(libc::EPERM)) if !is_capable() => Err("needs CAP_SYS_MODULE".into()),
+        _ => Ok(()),
+    }
+}
+
+fn is_capable() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+        })
+        .is_some_and(|caps| caps & (1 << 16) != 0)
 }
 
 /// Outcome of trying one hook at one tier.
@@ -870,6 +1252,97 @@ mod tests {
             d[o..o + n.len()].copy_from_slice(n.as_bytes());
         }
         d
+    }
+
+    #[test]
+    fn risky_patterns_encode_exact_names_and_prefixes() {
+        let exact = risky_key("net-pf-38").unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(exact[0..4].try_into().unwrap()),
+            10 * 8,
+            "name + NUL"
+        );
+        assert_eq!(&exact[4..13], b"net-pf-38");
+        let prefix = risky_key("nft-*").unwrap();
+        assert_eq!(u32::from_ne_bytes(prefix[0..4].try_into().unwrap()), 4 * 8);
+        assert_eq!(&prefix[4..8], b"nft-");
+        assert!(prefix[8..].iter().all(|&b| b == 0));
+        assert!(risky_key("").is_err());
+        assert!(risky_key(&"x".repeat(MODULE_NAME_LEN)).is_err());
+    }
+
+    #[test]
+    fn matrix_cells_follow_adr_0005() {
+        let m = KmodMatrix::ENFORCE;
+        assert_eq!(m.user_unprivileged, [Action::Deny, Action::Deny]);
+        assert_eq!(
+            m.user_privileged,
+            [Action::Audit, Action::Audit],
+            "no amplification"
+        );
+        for k in [m.kernel_internal, m.kernel_handoff, m.kernel_unknown] {
+            assert_eq!(
+                k,
+                [Action::Audit, Action::Deny],
+                "risky denied, other audited"
+            );
+        }
+        let b = m.encode();
+        assert_eq!(b[0], 1, "enabled");
+        assert_eq!(&b[1..11], &[1, 1, 2, 2, 1, 2, 1, 2, 1, 2]);
+        let o = m.observe();
+        assert!(
+            [o.user_unprivileged, o.kernel_handoff, o.kernel_unknown]
+                .iter()
+                .flatten()
+                .all(|a| *a != Action::Deny)
+        );
+    }
+
+    #[test]
+    fn stage_hooks_take_no_allow_rules() {
+        for hook in [Hook::KernelReadFile, Hook::BprmCheck] {
+            let r = AllowRule {
+                euid: Some(0),
+                ..rule(hook)
+            };
+            assert!(r.validate().unwrap_err().contains("ADR 0005"), "{hook:?}");
+        }
+    }
+
+    #[test]
+    fn parses_matrix_class_and_reason() {
+        let mut d = sample(1, 3, 2);
+        d[474] = 4;
+        d[475] = REASON_RISKY;
+        let e = GuardEvent::parse(&d).unwrap();
+        assert_eq!(e.kclass, Some(KmodClass::KernelHandoff));
+        assert_eq!(e.reason, REASON_RISKY);
+        d[474] = 9;
+        assert_eq!(GuardEvent::parse(&d).unwrap().kclass, None);
+    }
+
+    #[test]
+    fn parses_origin_facts_and_stack() {
+        let mut d = sample(1, 3, 2);
+        d[472] = 1 | 2 | 4 | 8;
+        d[473] = 2;
+        d[480..488].copy_from_slice(&(1u64 << 16).to_ne_bytes());
+        d[488..496].copy_from_slice(&0xffff_ffff_8100_0000u64.to_ne_bytes());
+        d[496..504].copy_from_slice(&0xffff_ffff_8110_0000u64.to_ne_bytes());
+        d[504..512].copy_from_slice(&0xffff_ffff_8120_0000u64.to_ne_bytes());
+        let e = GuardEvent::parse(&d).unwrap();
+        assert!(e.origin.kthread && e.origin.wq_worker && e.origin.init_userns);
+        assert!(e.origin.cap_sys_module);
+        assert!(
+            !e.origin.privileged_user(),
+            "kernel threads are not privileged users"
+        );
+        assert_eq!(e.origin.kfunc, 0xffff_ffff_8100_0000);
+        assert_eq!(e.stack, vec![0xffff_ffff_8110_0000, 0xffff_ffff_8120_0000]);
+        let plain = GuardEvent::parse(&sample(1, 1, 2)).unwrap();
+        assert_eq!(plain.origin, Origin::default());
+        assert!(plain.stack.is_empty());
     }
 
     #[test]
