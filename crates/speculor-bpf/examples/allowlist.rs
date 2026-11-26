@@ -7,7 +7,7 @@
 //!
 //! Usage: allowlist <work directory on ext4 or btrfs>
 //! Child modes (used by this lab and by `scripts/vm-learn.sh`):
-//! `--child-alg`, `--child-userns`, `--child-socket <family>`,
+//! `--child-alg`, `--child-userns`, `--child-socket <family> [type] [protocol]`,
 //! `--child-alg-bind <type> <name>`.
 //! `scripts/vm-allowlist.sh` prepares the filesystems and runs it.
 
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use speculor_bpf::allowlist::{AllowSpec, Resolver, Service};
 use speculor_bpf::guard::{AF_ALG, Action, AllowRule, EventKind, Guard, Hook, select_tiers};
 use speculor_bpf::identity::{self, ExeKey, KeyError};
@@ -35,7 +35,11 @@ fn main() -> ExitCode {
         Some("--child-alg") => child_alg(),
         Some("--child-userns") => child_userns(),
         Some("--child-alg-on") => child_alg_on(args.get(2).map(Path::new)),
-        Some("--child-socket") => child_socket(args.get(2).and_then(|f| f.parse().ok())),
+        Some("--child-socket") => child_socket(
+            args.get(2).and_then(|f| f.parse().ok()),
+            args.get(3).and_then(|t| t.parse().ok()).unwrap_or(2),
+            args.get(4).and_then(|p| p.parse().ok()),
+        ),
         Some("--child-alg-bind") => child_alg_bind(
             args.get(2).map_or("", String::as_str),
             args.get(3).map_or("", String::as_str),
@@ -60,13 +64,18 @@ fn child_alg() -> ExitCode {
     }
 }
 
-/// Asks for a socket of any family (e.g. 19, which makes the kernel request
-/// module `net-pf-19`). Exit 0 if created, 1 if denied, 2 otherwise.
-fn child_socket(family: Option<i32>) -> ExitCode {
+/// Asks for a socket of any family, type (default SOCK_DGRAM) and protocol,
+/// e.g. family 19 (the kernel requests module `net-pf-19`) or 2 1 132
+/// (SCTP over IPv4). Exit 0 if created, 1 if denied, 2 otherwise.
+fn child_socket(family: Option<i32>, kind: i32, protocol: Option<i32>) -> ExitCode {
     let Some(family) = family else {
         return ExitCode::from(2);
     };
-    match Socket::new(Domain::from(family), Type::DGRAM, None) {
+    match Socket::new(
+        Domain::from(family),
+        Type::from(kind),
+        protocol.map(Protocol::from),
+    ) {
         Ok(_) => ExitCode::from(OK as u8),
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => ExitCode::from(DENIED as u8),
         Err(_) => ExitCode::from(2),

@@ -10,7 +10,7 @@ use speculor_bpf::guard::{Hook, MAX_FAMILY};
 
 use super::names::{self, family_name};
 use super::{Candidate, EVERYDAY_FAMILIES, Learner, Session};
-use crate::policy::render_spec;
+use crate::policy::{Cut, Families, KernelApproval, render_cut, render_kernel, render_spec};
 
 fn who(c: &Candidate, users: &HashMap<u32, String>) -> String {
     let uid = |u: &u32| match users.get(u) {
@@ -102,6 +102,7 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
         "# audited: socket families except unix, inet, inet6 and netlink; user\n\
          # namespaces; module autoload requests"
     );
+    s.push_str(&cut_section(session));
     let mut current = None;
     for c in &candidates {
         let op = (c.spec.hook, c.spec.family, c.spec.module.clone());
@@ -162,6 +163,35 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
                 let _ = writeln!(s, "#     through {}", k.call_chain.join(" <- "));
             }
         }
+        // Internal kernel functions may be approved per (function, module).
+        // Handoff and unknown origins never are: they could be acting for
+        // an unprivileged user.
+        for k in &kernel {
+            let module = k.op.module.clone();
+            match &k.origin {
+                super::OriginClass::KernelInternal { function } => {
+                    let _ = writeln!(
+                        s,
+                        "\n# {} requested by {function}, {}x",
+                        module.as_deref().unwrap_or("?"),
+                        k.count
+                    );
+                    s.push_str(&render_kernel(&KernelApproval {
+                        function: function.clone(),
+                        module,
+                    }));
+                }
+                super::OriginClass::KernelHandoff { function } => {
+                    let _ = writeln!(
+                        s,
+                        "\n# Not proposed: {function} works for user requests; approving it would\n\
+                         # let any user reach {} through it.",
+                        module.as_deref().unwrap_or("?")
+                    );
+                }
+                _ => {}
+            }
+        }
     }
     let stages = learner.stage_observations();
     if !stages.is_empty() {
@@ -187,6 +217,32 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
         let _ = writeln!(s, "\n# Nothing audited was used during this session.");
     }
     s
+}
+
+/// The `[cut]` table a learned policy starts from: everything learning
+/// audited, for the hooks that worked during the session.
+fn cut_section(session: &Session) -> String {
+    let has = |h: Hook| session.tiers.iter().any(|(x, _)| *x == h);
+    let cut = Cut {
+        socket_families: if has(Hook::SocketCreate) {
+            Families::Rare
+        } else {
+            Families::None
+        },
+        userns: has(Hook::UsernsCreate),
+        module_autoload: has(Hook::KernelModuleRequest),
+        risky_modules: Vec::new(),
+        blocked_modules: Vec::new(),
+        module_integrity: has(Hook::KernelReadFile),
+        executor: has(Hook::BprmCheck),
+    };
+    format!(
+        "\n# ==== What `speculor enforce` denies unless an allow rule below matches.\n\
+         # Rehearse first with `speculor enforce --observe`. risky_modules is a shield\n\
+         # decision (P9): while it is empty, module requests by kernel threads are\n\
+         # never denied, and unprivileged processes without a rule still are.\n{}",
+        render_cut(&cut)
+    )
 }
 
 /// Text summary for the terminal.

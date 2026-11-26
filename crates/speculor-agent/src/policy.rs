@@ -13,18 +13,204 @@
 //! A rule needs `unit`, `cgroup` or `euid`; `exe` never stands alone
 //! (ADR 0004). Unknown fields are errors, so a typo cannot silently widen
 //! or narrow a rule.
+//!
+//! What gets cut, i.e. denied unless an allow rule matches, is in `[cut]`;
+//! nothing is cut without it. Approved kernel-thread requests (ADR 0005)
+//! are `[[kernel]]` tables:
+//!
+//! ```toml
+//! [cut]
+//! socket_families = "rare"     # all but unix, inet, inet6, netlink; or [38, 19]
+//! userns = true
+//! module_autoload = true       # the request matrix of ADR 0005
+//! risky_modules = ["net-pf-38", "algif-*"]
+//! blocked_modules = []         # refused at load, whoever asks
+//! module_integrity = true      # module files: root-owned, under /lib/modules
+//! executor = true              # usermode helper: root-owned files only
+//!
+//! [[kernel]]
+//! function = "some_kernel_function"
+//! module = "crypto-xyz"        # omit for any module
+//! ```
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use speculor_bpf::allowlist::{AllowSpec, Service};
-use speculor_bpf::guard::Hook;
+use speculor_bpf::guard::{Hook, MAX_FAMILY, MODULE_NAME_LEN};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
     #[serde(default)]
     allow: Vec<AllowEntry>,
+    cut: Option<CutEntry>,
+    #[serde(default)]
+    kernel: Vec<KernelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CutEntry {
+    #[serde(default)]
+    socket_families: Option<FamiliesEntry>,
+    #[serde(default)]
+    userns: bool,
+    #[serde(default)]
+    module_autoload: bool,
+    #[serde(default)]
+    risky_modules: Vec<String>,
+    #[serde(default)]
+    blocked_modules: Vec<String>,
+    #[serde(default)]
+    module_integrity: bool,
+    #[serde(default)]
+    executor: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum FamiliesEntry {
+    Named(String),
+    List(Vec<u32>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KernelEntry {
+    function: String,
+    module: Option<String>,
+}
+
+/// Socket families a policy cuts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Families {
+    None,
+    /// Every family except unix, inet, inet6 and netlink.
+    Rare,
+    List(Vec<u32>),
+}
+
+impl Families {
+    /// The families this cuts.
+    pub fn resolve(&self) -> Vec<u32> {
+        match self {
+            Families::None => Vec::new(),
+            Families::Rare => (0..MAX_FAMILY)
+                .filter(|f| !crate::learn::EVERYDAY_FAMILIES.contains(f))
+                .collect(),
+            Families::List(l) => l.clone(),
+        }
+    }
+}
+
+/// What a policy denies unless an allow rule matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    pub socket_families: Families,
+    pub userns: bool,
+    /// The ADR 0005 request matrix for module autoload.
+    pub module_autoload: bool,
+    pub risky_modules: Vec<String>,
+    pub blocked_modules: Vec<String>,
+    pub module_integrity: bool,
+    pub executor: bool,
+}
+
+/// An approved (kernel function, module) pair; `None` = any module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelApproval {
+    pub function: String,
+    pub module: Option<String>,
+}
+
+/// A whole policy file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    pub allow: Vec<AllowSpec>,
+    pub cut: Option<Cut>,
+    pub kernel: Vec<KernelApproval>,
+}
+
+fn check_module_pattern(p: &str, what: &str) -> Result<(), String> {
+    let name = p.strip_suffix('*').unwrap_or(p);
+    if (name.is_empty() && !p.ends_with('*'))
+        || name.len() >= MODULE_NAME_LEN
+        || name.contains('\0')
+    {
+        return Err(format!("{what}: bad module name {p:?}"));
+    }
+    Ok(())
+}
+
+/// Parses and validates a whole policy.
+pub fn parse_policy(text: &str) -> Result<Policy, String> {
+    let file: PolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    let allow = allow_specs(file.allow)?;
+    let cut = match file.cut {
+        None => None,
+        Some(c) => {
+            let socket_families = match c.socket_families {
+                None => Families::None,
+                Some(FamiliesEntry::Named(n)) if n == "rare" => Families::Rare,
+                Some(FamiliesEntry::Named(n)) if n == "none" => Families::None,
+                Some(FamiliesEntry::Named(n)) => {
+                    return Err(format!(
+                        "cut: socket_families must be \"rare\", \"none\" or a list, not {n:?}"
+                    ));
+                }
+                Some(FamiliesEntry::List(l)) => {
+                    if let Some(f) = l.iter().find(|f| **f >= MAX_FAMILY) {
+                        return Err(format!("cut: socket family {f} is out of range"));
+                    }
+                    Families::List(l)
+                }
+            };
+            for p in &c.risky_modules {
+                check_module_pattern(p, "cut.risky_modules")?;
+            }
+            for p in &c.blocked_modules {
+                if p.ends_with('*') {
+                    return Err(format!(
+                        "cut.blocked_modules: {p:?}: blocks take exact names"
+                    ));
+                }
+                check_module_pattern(p, "cut.blocked_modules")?;
+            }
+            Some(Cut {
+                socket_families,
+                userns: c.userns,
+                module_autoload: c.module_autoload,
+                risky_modules: c.risky_modules,
+                blocked_modules: c.blocked_modules,
+                module_integrity: c.module_integrity,
+                executor: c.executor,
+            })
+        }
+    };
+    let kernel = file
+        .kernel
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| {
+            if k.function.is_empty() {
+                return Err(format!("kernel rule {}: empty function", i + 1));
+            }
+            if let Some(m) = &k.module {
+                check_module_pattern(m, &format!("kernel rule {}", i + 1))?;
+            }
+            Ok(KernelApproval {
+                function: k.function,
+                module: k.module,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Policy { allow, cut, kernel })
+}
+
+pub fn load_policy(path: &Path) -> Result<Policy, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_policy(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,10 +230,14 @@ pub fn hook_by_name(name: &str) -> Option<Hook> {
     Hook::ALL.into_iter().find(|h| h.name() == name)
 }
 
-/// Parses and validates a policy. Errors name the rule (1-based).
+/// Parses and validates a policy's allow rules. Errors name the rule
+/// (1-based).
 pub fn parse(text: &str) -> Result<Vec<AllowSpec>, String> {
-    let file: PolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
-    file.allow
+    parse_policy(text).map(|p| p.allow)
+}
+
+fn allow_specs(entries: Vec<AllowEntry>) -> Result<Vec<AllowSpec>, String> {
+    entries
         .into_iter()
         .enumerate()
         .map(|(i, e)| {
@@ -103,6 +293,38 @@ pub fn toml_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A `[cut]` table.
+pub fn render_cut(cut: &Cut) -> String {
+    let list = |v: &[String]| v.iter().map(|m| toml_str(m)).collect::<Vec<_>>().join(", ");
+    let families = match &cut.socket_families {
+        Families::None => toml_str("none"),
+        Families::Rare => toml_str("rare"),
+        Families::List(l) => format!(
+            "[{}]",
+            l.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    format!(
+        "[cut]\nsocket_families = {families}\nuserns = {}\nmodule_autoload = {}\n\
+         risky_modules = [{}]\nblocked_modules = [{}]\nmodule_integrity = {}\nexecutor = {}\n",
+        cut.userns,
+        cut.module_autoload,
+        list(&cut.risky_modules),
+        list(&cut.blocked_modules),
+        cut.module_integrity,
+        cut.executor
+    )
+}
+
+/// A `[[kernel]]` table.
+pub fn render_kernel(k: &KernelApproval) -> String {
+    let mut s = format!("[[kernel]]\nfunction = {}\n", toml_str(&k.function));
+    if let Some(m) = &k.module {
+        s += &format!("module = {}\n", toml_str(m));
+    }
+    s
 }
 
 /// One `[[allow]]` table for `spec`. Paths that are not valid UTF-8 cannot
@@ -179,6 +401,79 @@ mod tests {
         assert!(parse(hook).unwrap_err().contains("unknown hook"));
         let relative = "[[allow]]\nhook = \"userns_create\"\nexe = \"bin/x\"\neuid = 0\n";
         assert!(parse(relative).unwrap_err().contains("absolute"));
+    }
+
+    #[test]
+    fn parses_cut_and_kernel_approvals() {
+        let p = parse_policy(
+            r#"
+            [cut]
+            socket_families = "rare"
+            userns = true
+            module_autoload = true
+            risky_modules = ["net-pf-38", "nft-*"]
+            blocked_modules = ["algif_aead"]
+            module_integrity = true
+            executor = true
+
+            [[kernel]]
+            function = "some_driver_work"
+            module = "crypto-ccm"
+
+            [[kernel]]
+            function = "other_work"
+            "#,
+        )
+        .unwrap();
+        let cut = p.cut.unwrap();
+        assert_eq!(cut.socket_families, Families::Rare);
+        assert_eq!(cut.socket_families.resolve().len(), 60);
+        assert!(cut.userns && cut.module_autoload && cut.module_integrity && cut.executor);
+        assert_eq!(p.kernel.len(), 2);
+        assert_eq!(p.kernel[1].module, None);
+    }
+
+    #[test]
+    fn nothing_is_cut_without_a_cut_table() {
+        let p = parse_policy("[[allow]]\nhook = \"userns_create\"\neuid = 0\n").unwrap();
+        assert!(p.cut.is_none());
+        let empty = parse_policy("[cut]\n").unwrap().cut.unwrap();
+        assert_eq!(empty.socket_families, Families::None);
+        assert!(!empty.userns && !empty.module_autoload && !empty.executor);
+    }
+
+    #[test]
+    fn rejects_bad_cuts() {
+        for bad in [
+            "[cut]\nsocket_families = \"most\"\n",
+            "[cut]\nsocket_families = [64]\n",
+            "[cut]\nblocked_modules = [\"algif-*\"]\n",
+            "[cut]\nrisky_modules = [\"\"]\n",
+            "[cut]\nuserns = true\nuser_ns = true\n",
+            "[[kernel]]\nfunction = \"\"\n",
+        ] {
+            assert!(parse_policy(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rendered_cut_and_kernel_parse_back() {
+        let cut = Cut {
+            socket_families: Families::List(vec![38, 19]),
+            userns: true,
+            module_autoload: true,
+            risky_modules: vec!["net-pf-38".into(), "crypto-*".into()],
+            blocked_modules: vec!["algif_aead".into()],
+            module_integrity: false,
+            executor: true,
+        };
+        let k = KernelApproval {
+            function: "f".into(),
+            module: Some("crypto-ccm".into()),
+        };
+        let p = parse_policy(&format!("{}\n{}", render_cut(&cut), render_kernel(&k))).unwrap();
+        assert_eq!(p.cut, Some(cut));
+        assert_eq!(p.kernel, vec![k]);
     }
 
     #[test]

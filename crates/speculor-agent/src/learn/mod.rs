@@ -46,7 +46,7 @@ pub struct Operation {
 }
 
 impl Operation {
-    fn of(e: &GuardEvent) -> Self {
+    pub fn of(e: &GuardEvent) -> Self {
         Self {
             hook: e.hook,
             family: (e.hook == Hook::SocketCreate).then_some(e.family as u32),
@@ -756,7 +756,7 @@ pub fn run(
     Ok((learner, session))
 }
 
-fn is_root() -> bool {
+pub fn is_root() -> bool {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {

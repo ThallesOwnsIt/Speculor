@@ -157,7 +157,11 @@ fn candidates_file_enables_only_strong_rules() {
         dropped: 0,
     };
     let text = toml(&l, &session);
-    let specs = crate::policy::parse(&text).unwrap();
+    let policy = crate::policy::parse_policy(&text).unwrap();
+    let cut = policy.cut.expect("learned files carry a [cut]");
+    assert_eq!(cut.socket_families, crate::policy::Families::Rare);
+    assert!(!cut.userns, "the userns hook did not run in this session");
+    let specs = policy.allow;
     let strong: Vec<_> = l
         .candidates()
         .into_iter()

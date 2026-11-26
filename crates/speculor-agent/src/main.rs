@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use speculor_agent::posture::{self, render, sysroot::SysRoot};
-use speculor_agent::{learn, policy};
+use speculor_agent::{enforce, learn, policy};
 use speculor_bpf::allowlist::{Resolver, Service};
 use speculor_bpf::guard::{Hook, Tier};
 
@@ -48,6 +48,20 @@ enum Command {
         /// Where to write the candidate rules (TOML, owner-only).
         #[arg(long, default_value = "speculor-learned.toml")]
         out: PathBuf,
+    },
+    /// Apply a policy in the foreground: deny what its [cut] lists unless an
+    /// allow rule matches. Needs root. Ctrl-C, SIGTERM or any exit detaches
+    /// everything; nothing is pinned.
+    Enforce {
+        /// Policy file (TOML), e.g. reviewed output of `learn`.
+        #[arg(long)]
+        policy: PathBuf,
+        /// Report what would be denied, deny nothing.
+        #[arg(long)]
+        observe: bool,
+        /// Stop after this many seconds (default: run until stopped).
+        #[arg(long)]
+        duration: Option<u64>,
     },
     /// Work with allow-rule policy files.
     Policy {
@@ -114,6 +128,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Enforce {
+            policy,
+            observe,
+            duration,
+        } => {
+            let opts = enforce::Options {
+                observe,
+                duration: duration.map(Duration::from_secs),
+            };
+            let mut out = std::io::stdout();
+            match enforce::run(&policy, opts, &mut out) {
+                Ok(s) => write_stdout(&format!(
+                    "speculor: detached. {} denied, {} allowed by rule, {} audited, {} lost, {} resolutions\n",
+                    s.denied, s.allowed_by_rule, s.audited, s.dropped, s.resolutions
+                )),
+                Err(e) => {
+                    eprintln!("speculor: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Command::Policy {
             action: PolicyCommand::Check { file },
         } => policy_check(&file),
@@ -121,14 +156,48 @@ fn main() -> ExitCode {
 }
 
 fn policy_check(file: &Path) -> ExitCode {
-    let specs = match policy::load(file) {
-        Ok(s) => s,
+    let pol = match policy::load_policy(file) {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("speculor: {e}");
             return ExitCode::from(2);
         }
     };
-    let mut resolver = match Resolver::new(specs) {
+    let mut header = String::new();
+    match &pol.cut {
+        None => header += "cut: none (nothing would be denied)\n",
+        Some(c) => {
+            header += &format!(
+                "cut: {} socket families, userns {}, module autoload {} ({} risky patterns), \
+                 {} blocked modules, module integrity {}, executor {}\n",
+                c.socket_families.resolve().len(),
+                c.userns,
+                c.module_autoload,
+                c.risky_modules.len(),
+                c.blocked_modules.len(),
+                c.module_integrity,
+                c.executor
+            );
+        }
+    }
+    if !pol.kernel.is_empty() {
+        let ksyms = speculor_bpf::ksyms::Ksyms::load().unwrap_or_default();
+        for k in &pol.kernel {
+            let found = if !ksyms.usable() {
+                "cannot check without root"
+            } else if ksyms.address(&k.function).is_some() {
+                "present"
+            } else {
+                "NOT in this kernel"
+            };
+            header += &format!(
+                "kernel: {} may request {} ({found})\n",
+                k.function,
+                k.module.as_deref().unwrap_or("any module")
+            );
+        }
+    }
+    let mut resolver = match Resolver::new(pol.allow) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("speculor: {e}");
@@ -136,7 +205,11 @@ fn policy_check(file: &Path) -> ExitCode {
         }
     };
     let res = resolver.resolve();
-    let mut out = format!("{}: {} rules\n", file.display(), resolver.specs().len());
+    let mut out = format!(
+        "{}: {} allow rules\n{header}",
+        file.display(),
+        resolver.specs().len()
+    );
     for (i, spec) in resolver.specs().iter().enumerate() {
         let mut what = vec![spec.hook.name().to_string()];
         if let Some(f) = spec.family {

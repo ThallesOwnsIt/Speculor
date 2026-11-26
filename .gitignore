@@ -11,3 +11,6 @@
 
 # Design decisions (ADRs): kept locally, never committed
 /docs/
+# Learned policies name programs, services and users of a host.
+/speculor-learned.toml
+/speculor-learned.toml.tmp

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Learning mode end to end, as root inside a virtme-ng VM: learn while test
-# programs use rare sockets, user namespaces and module autoload; then
-# enforce the learned policy and check what it allows and denies.
+# programs use rare sockets, user namespaces and module autoload; rehearse
+# the learned policy with `speculor enforce --observe`; enforce it with
+# `speculor enforce` on every process and check what it allows and denies,
+# including a planted modprobe_path.
 #
 # Usage:
 #   scripts/vm-learn.sh            # the host kernel
@@ -12,7 +14,6 @@ cd "$(dirname "$0")/.."
 if [[ "${1:-}" == "--in-guest" ]]; then
   repo="$(pwd)"
   speculor="$repo/target/debug/speculor"
-  enforce="$repo/target/debug/examples/enforce"
   app_src="$repo/target/debug/examples/allowlist"
   modprobe loop 2>/dev/null || true
   mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
@@ -68,25 +69,84 @@ if [[ "${1:-}" == "--in-guest" ]]; then
     && echo "  PASS  privileged requester recognised" || echo "  FAIL  privileged requester recognised"
   echo "== policy check"; "$speculor" policy check "$w/learned.toml"; echo "(exit $?)"
 
-  echo "== enforce the learned policy"
-  cases=(
-    "allow:$nobody $w/me/app --child-alg"
-    "deny:$w/me/app --child-alg"
-    "allow:sh -c 'echo \$\$ > $svc/cgroup.procs && exec $w/me/app --child-alg'"
-    "deny:$nobody $w/mt/app --child-alg"
-    "deny:$nobody $w/me/other --child-alg"
-  )
-  if grep -q '"userns_create"' "$w/learned.toml"; then
-    cases+=("allow:$nobody $w/me/app --child-userns" "deny:$nobody $w/me/other --child-userns")
+  echo "== speculor enforce --observe (rehearsal: reports, denies nothing)"
+  "$speculor" enforce --observe --policy "$w/learned.toml" --duration 6 > "$w/observe.log" 2>&1 &
+  observer=$!
+  for _ in $(seq 1 120); do grep -q 'speculor: observing' "$w/observe.log" 2>/dev/null && break; sleep 0.25; done
+  $nobody "$w/me/other" --child-alg >/dev/null 2>&1; obs_code=$?
+  wait "$observer"
+  fails=0
+  if [[ $obs_code == 0 ]] && grep -q 'AUDIT socket_create AF_ALG' "$w/observe.log" && grep -q ' 0 denied' "$w/observe.log"; then
+    echo "  PASS  observe: unlearned AF_ALG reported, not denied"
+  else
+    echo "  FAIL  observe: unlearned AF_ALG reported, not denied (exit $obs_code)"; fails=$((fails+1))
   fi
-  "$enforce" "$w/learned.toml" "${cases[@]}"
+
+  echo "== speculor enforce (the learned policy, every process)"
+  "$speculor" enforce --policy "$w/learned.toml" > "$w/enforce.log" 2>&1 &
+  enforcer=$!
+  for _ in $(seq 1 120); do grep -q 'speculor: enforcing' "$w/enforce.log" 2>/dev/null && break; sleep 0.25; done
+  expect() {
+    local want=$1; shift
+    "$@" >/dev/null 2>&1; local code=$?
+    case "$want:$code" in
+      allow:0|deny:1) echo "  PASS  $want: $*" ;;
+      *) echo "  FAIL  $want: $* (exit $code)"; fails=$((fails+1)) ;;
+    esac
+  }
+  expect allow $nobody "$w/me/app" --child-alg
+  expect deny "$w/me/app" --child-alg
+  expect allow in_svc "$w/me/app" --child-alg
+  expect deny $nobody "$w/mt/app" --child-alg
+  expect deny $nobody "$w/me/other" --child-alg
+  if grep -q '"userns_create"' "$w/learned.toml"; then
+    expect allow $nobody "$w/me/app" --child-userns
+    expect deny $nobody "$w/me/other" --child-userns
+  fi
+  # Module autoload by a program nobody learned. Rare families never get
+  # that far (the socket cut denies them first), so use SCTP over IPv4: an
+  # everyday family whose protocol module is autoloaded.
+  sctp_free=no
+  f=$(modinfo -F filename sctp 2>/dev/null)
+  [[ -n "$f" && "$f" != "(builtin)" ]] && ! grep -q '^sctp ' /proc/modules && sctp_free=yes
+  $nobody "$w/me/other" --child-socket 2 1 132 >/dev/null 2>&1
+  # The modprobe_path overwrite: the kernel must not run the planted file.
+  mkdir -p "$w/evil" && printf '#!/bin/sh\ntouch %s/evil/ran\n' "$w" > "$w/evil/x" \
+    && chmod 0755 "$w/evil/x" && chown 65534:65534 "$w/evil/x"
+  saved=$(cat /proc/sys/kernel/modprobe)
+  echo "$w/evil/x" > /proc/sys/kernel/modprobe
+  # The learned program in its service may open family 19, so the kernel
+  # gets as far as requesting net-pf-19 and running the helper.
+  in_svc "$w/me/app" --child-socket 19 >/dev/null 2>&1
+  sleep 0.5
+  echo "$saved" > /proc/sys/kernel/modprobe
+  if [[ ! -e "$w/evil/ran" ]] && grep -q 'DENY  usermode-helper exec' "$w/enforce.log"; then
+    echo "  PASS  planted modprobe_path never ran (kernel.modprobe restored to $saved)"
+  else
+    echo "  FAIL  planted modprobe_path never ran"; fails=$((fails+1))
+  fi
+  sleep 0.5
+  kill -INT "$enforcer"; wait "$enforcer"
+  if [[ $sctp_free != yes ]]; then
+    echo "  SKIP  unlearned module request denied by the matrix (no unloaded sctp module)"
+  elif grep -q 'DENY  kernel_module_request net-pf-2-proto-132.*unprivileged' "$w/enforce.log" \
+       && ! grep -q '^sctp ' /proc/modules; then
+    echo "  PASS  unlearned module request (SCTP) denied by the matrix"
+  else
+    echo "  FAIL  unlearned module request (SCTP) denied by the matrix"; fails=$((fails+1))
+  fi
+  grep -q 'speculor: detached' "$w/enforce.log" && echo "  PASS  detached on Ctrl-C" \
+    || { echo "  FAIL  detached on Ctrl-C"; fails=$((fails+1)); }
+  echo "== enforce log"
+  sed 's/^/  | /' "$w/enforce.log" | tail -25
+  echo "Summary: $([[ $fails == 0 ]] && echo 'all checks passed' || echo "$fails check(s) failed")"
   rmdir "$svc" 2>/dev/null
   exit 0
 fi
 
 set -e
 kernel="${1:-}"
-cargo build -q -p speculor-agent --bin speculor --example enforce
+cargo build -q -p speculor-agent --bin speculor
 cargo build -q -p speculor-bpf --example allowlist
 args=(--force-9p --user root --memory 2G)
 if [[ -n "$kernel" ]]; then

@@ -1,8 +1,10 @@
 //! The Speculor agent.
 //!
 //! [`posture`] reports what an attacker can reach; [`learn`] watches what the
-//! host really uses and proposes allow rules; [`policy`] reads them back.
+//! host really uses and proposes allow rules; [`policy`] reads them back;
+//! [`enforce`] applies a policy in the foreground.
 
+pub mod enforce;
 pub mod learn;
 pub mod policy;
 pub mod posture;
