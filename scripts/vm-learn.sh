@@ -35,6 +35,9 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   # Activity while learning.
   $nobody "$w/me/app" --child-alg          # what + who
   $nobody "$w/me/app" --child-userns       # what + who (6.1+)
+  # nf_tables configuration inside a user namespace (ADR 0006): learned with
+  # its protocol, proposed disabled (the user could inject into the program).
+  $nobody "$w/me/app" --child-userns-socket 16 3 12
   in_svc "$w/me/app" --child-alg           # what + where
   $nobody "$w/mt/app" --child-alg          # tmpfs: coarse, disabled
   $nobody "$w/me/app" --child-socket 19    # AF_ECONET + module net-pf-19
@@ -99,10 +102,23 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   expect allow in_svc "$w/me/app" --child-alg
   expect deny $nobody "$w/mt/app" --child-alg
   expect deny $nobody "$w/me/other" --child-alg
-  if grep -q '"userns_create"' "$w/learned.toml"; then
-    expect allow $nobody "$w/me/app" --child-userns
-    expect deny $nobody "$w/me/other" --child-userns
+  # P9 (ADR 0006): a user namespace was created while learning, so creating
+  # them stays open, and nf_tables configuration is cut inside them.
+  if grep -q '^userns = false' "$w/learned.toml" \
+     && grep -q '^userns_inside = \["netlink-netfilter"\]' "$w/learned.toml"; then
+    echo "  PASS  learned cut: creation open, netfilter cut inside user namespaces"
+  else
+    echo "  FAIL  learned cut: creation open, netfilter cut inside user namespaces"; fails=$((fails+1))
   fi
+  if grep -q '^# protocol = 12' "$w/learned.toml"; then
+    echo "  PASS  inside-namespace rule proposed with its protocol, written disabled"
+  else
+    echo "  FAIL  inside-namespace rule proposed with its protocol, written disabled"; fails=$((fails+1))
+  fi
+  expect allow $nobody "$w/me/other" --child-userns
+  expect deny $nobody "$w/me/app" --child-userns-socket 16 3 12
+  expect deny $nobody "$w/me/other" --child-userns-socket 16 3 12
+  expect allow $nobody "$w/me/other" --child-userns-socket 16 3 0
   # Module autoload by a program nobody learned. Rare families never get
   # that far (the socket cut denies them first), so use SCTP over IPv4: an
   # everyday family whose protocol module is autoloaded.

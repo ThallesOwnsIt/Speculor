@@ -51,7 +51,9 @@ enum Command {
     },
     /// Apply a policy in the foreground: deny what its [cut] lists unless an
     /// allow rule matches. Needs root. Ctrl-C, SIGTERM or any exit detaches
-    /// everything; nothing is pinned.
+    /// everything; nothing is pinned. While it runs, SIGHUP reloads the
+    /// policy, SIGUSR1 stops cutting user namespace creation (operations
+    /// inside them stay cut) and SIGUSR2 cuts it again.
     Enforce {
         /// Policy file (TOML), e.g. reviewed output of `learn`.
         #[arg(long)]
@@ -167,9 +169,19 @@ fn policy_check(file: &Path) -> ExitCode {
     match &pol.cut {
         None => header += "cut: none (nothing would be denied)\n",
         Some(c) => {
+            let inside = if c.userns_inside.is_empty() {
+                "nothing".to_string()
+            } else {
+                c.userns_inside
+                    .iter()
+                    .map(policy::UsernsOp::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             header += &format!(
-                "cut: {} socket families, userns {}, module autoload {} ({} risky patterns), \
-                 {} blocked modules, module integrity {}, executor {}\n",
+                "cut: {} socket families, userns creation {}, inside user namespaces {inside}, \
+                 module autoload {} ({} risky patterns), {} blocked modules, module integrity {}, \
+                 executor {}\n",
                 c.socket_families.resolve().len(),
                 c.userns,
                 c.module_autoload,
@@ -214,6 +226,9 @@ fn policy_check(file: &Path) -> ExitCode {
         let mut what = vec![spec.hook.name().to_string()];
         if let Some(f) = spec.family {
             what.push(format!("family {f}"));
+        }
+        if let Some(p) = spec.protocol {
+            what.push(format!("protocol {p}"));
         }
         if let Some(m) = &spec.module {
             what.push(format!("module {m}"));

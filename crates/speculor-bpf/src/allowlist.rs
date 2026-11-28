@@ -38,6 +38,8 @@ pub enum Service {
 pub struct AllowSpec {
     pub hook: Hook,
     pub family: Option<u32>,
+    /// `socket_create`: one protocol of the family; `None` = any.
+    pub protocol: Option<i32>,
     pub module: Option<String>,
     pub exe: Option<PathBuf>,
     pub service: Option<Service>,
@@ -50,6 +52,7 @@ impl AllowSpec {
         AllowRule {
             hook: self.hook,
             family: self.family,
+            protocol: self.protocol,
             module: self.module.clone(),
             exe: None,
             cgroup_id: self.service.as_ref().map(|_| 0),
@@ -128,6 +131,7 @@ impl Resolver {
             let base = AllowRule {
                 hook: spec.hook,
                 family: spec.family,
+                protocol: spec.protocol,
                 module: spec.module.clone(),
                 exe: None,
                 cgroup_id,
@@ -167,20 +171,18 @@ impl Resolver {
         }
         // The kernel holds ALLOW_PER_OP rules per operation; keep the first
         // ones (current keys come before retained old keys) and say so.
-        let mut per_op: Vec<(Hook, Option<u32>, Option<String>, usize)> = Vec::new();
+        type Op = (Hook, Option<u32>, Option<i32>, Option<String>);
+        let mut per_op: Vec<(Op, usize)> = Vec::new();
         let mut keep = Vec::with_capacity(out.rules.len());
         for r in &out.rules {
-            let op = (r.hook, r.family, r.module.clone());
-            let n = match per_op
-                .iter_mut()
-                .find(|(h, f, m, _)| (*h, *f, m.clone()) == op)
-            {
+            let op: Op = (r.hook, r.family, r.protocol, r.module.clone());
+            let n = match per_op.iter_mut().find(|(o, _)| *o == op) {
                 Some(e) => {
-                    e.3 += 1;
-                    e.3
+                    e.1 += 1;
+                    e.1
                 }
                 None => {
-                    per_op.push((op.0, op.1, op.2, 1));
+                    per_op.push((op, 1));
                     1
                 }
             };
@@ -279,6 +281,7 @@ mod tests {
         AllowSpec {
             hook: Hook::SocketCreate,
             family: Some(AF_ALG),
+            protocol: None,
             module: None,
             exe: None,
             service: None,

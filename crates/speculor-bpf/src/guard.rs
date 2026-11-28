@@ -221,6 +221,15 @@ pub const REASON_RISKY: u8 = 1;
 pub const REASON_UNTRUSTED: u8 = 2;
 /// An active shield blocks the module (load stage).
 pub const REASON_BLOCKED: u8 = 4;
+/// `socket_create`: cut only because the caller is inside a user namespace
+/// (ADR 0006).
+pub const REASON_USERNS: u8 = 8;
+
+/// In [`Guard::set_userns_inside`]: every protocol of the family
+/// (`USERNS_ANY_PROTOCOL` in `guard.bpf.c`).
+pub const USERNS_ANY_PROTOCOL: i32 = -1;
+/// Entries the `userns_inside` map holds.
+pub const USERNS_INSIDE_MAX: usize = 64;
 
 /// Origin classes of the request matrix (ADR 0005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -515,7 +524,7 @@ pub const ALLOW_OPS: usize = 256;
 /// Allow rules per operation (`ALLOW_PER_OP` in `guard.bpf.c`).
 pub const ALLOW_PER_OP: usize = 8;
 /// Sizes of `struct allow_key`, `struct allow_id` and `struct allow_set`.
-const ALLOW_KEY_SIZE: usize = 64;
+const ALLOW_KEY_SIZE: usize = 72;
 const ALLOW_ID_SIZE: usize = 32;
 const ALLOW_SET_SIZE: usize = 8 + ALLOW_PER_OP * ALLOW_ID_SIZE;
 
@@ -528,6 +537,9 @@ pub struct AllowRule {
     pub hook: Hook,
     /// `socket_create`: the address family allowed. Required there.
     pub family: Option<u32>,
+    /// `socket_create`: the protocol allowed; `None` = any protocol of the
+    /// family.
+    pub protocol: Option<i32>,
     /// `kernel_module_request`: the module name allowed; `None` = any.
     pub module: Option<String>,
     pub exe: Option<identity::ExeKey>,
@@ -568,20 +580,28 @@ impl AllowRule {
         if self.module.is_some() && self.hook != Hook::KernelModuleRequest {
             return Err("only kernel_module_request rules take a module name".into());
         }
+        if self.protocol.is_some() && self.hook != Hook::SocketCreate {
+            return Err("only socket_create rules take a protocol".into());
+        }
         if let Some(m) = &self.module {
             module_key(m).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
-    /// `struct allow_key`: the operation the rule allows. A module rule
-    /// without a name has an all-zero name and covers every module.
+    /// `struct allow_key`: the operation the rule allows. A socket rule
+    /// without a protocol, or a module rule without a name, covers every
+    /// protocol of the family or every module.
     fn op_key(&self) -> [u8; ALLOW_KEY_SIZE] {
         let mut b = [0u8; ALLOW_KEY_SIZE];
         b[0] = self.hook.code();
+        if let Some(p) = self.protocol {
+            b[1] = 1;
+            b[8..12].copy_from_slice(&p.to_ne_bytes());
+        }
         b[4..8].copy_from_slice(&self.family.unwrap_or(0).to_ne_bytes());
         if let Some(m) = &self.module {
-            b[8..8 + m.len()].copy_from_slice(m.as_bytes());
+            b[16..16 + m.len()].copy_from_slice(m.as_bytes());
         }
         b
     }
@@ -645,6 +665,14 @@ fn allow_sets(
             (key, v)
         })
         .collect())
+}
+
+/// `struct userns_op`: family, then protocol (`USERNS_ANY_PROTOCOL` = any).
+fn userns_op_key(family: u32, protocol: Option<i32>) -> [u8; 8] {
+    let mut k = [0u8; 8];
+    k[..4].copy_from_slice(&family.to_ne_bytes());
+    k[4..].copy_from_slice(&protocol.unwrap_or(USERNS_ANY_PROTOCOL).to_ne_bytes());
+    k
 }
 
 /// Map key for a module name: zero-padded, as the BPF side reads it. Names
@@ -859,6 +887,49 @@ impl Guard {
             .update(&0u32.to_ne_bytes(), &[action as u8], MapFlags::ANY)
     }
 
+    /// Replaces the socket operations cut for callers inside a user
+    /// namespace (ADR 0006): `(family, protocol)`, `None` for every protocol
+    /// of the family. Callers in the initial user namespace are not affected.
+    /// An empty list, or [`Action::None`], cuts nothing.
+    pub fn set_userns_inside(
+        &self,
+        ops: &[(u32, Option<i32>)],
+        action: Action,
+    ) -> libbpf_rs::Result<()> {
+        if ops.len() > USERNS_INSIDE_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("more than {USERNS_INSIDE_MAX} operations inside user namespaces"),
+            )
+            .into());
+        }
+        let mut keys = Vec::with_capacity(ops.len());
+        for &(family, protocol) in ops {
+            if family >= MAX_FAMILY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("address family {family} is out of range (max {MAX_FAMILY})"),
+                )
+                .into());
+            }
+            keys.push(userns_op_key(family, protocol).to_vec());
+        }
+        let map = &self.skel.maps.userns_inside;
+        let wanted = if action == Action::None {
+            Vec::new()
+        } else {
+            keys
+        };
+        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
+        for k in &wanted {
+            map.update(k, &[action as u8], MapFlags::ANY)?;
+        }
+        for k in stale {
+            map.delete(&k)?;
+        }
+        Ok(())
+    }
+
     /// Rule for one module name, matched exactly as requested.
     /// [`Action::None`] removes the rule.
     pub fn set_module(&self, name: &str, action: Action) -> libbpf_rs::Result<()> {
@@ -981,9 +1052,15 @@ impl Guard {
     }
 
     /// Waits up to `timeout` and returns every event received, including any
-    /// set aside during self-tests.
+    /// set aside during self-tests. A signal that cuts the wait short (an
+    /// operator's control signal, Ctrl-C) is not an error: the events so far
+    /// are returned and the caller checks its flags.
     pub fn poll_events(&mut self, timeout: Duration) -> libbpf_rs::Result<Vec<GuardEvent>> {
-        self.ringbuf.poll(timeout)?;
+        match self.ringbuf.poll(timeout) {
+            Ok(()) => {}
+            Err(e) if e.kind() == libbpf_rs::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
         let mut out = std::mem::take(&mut self.pending);
         out.extend(self.events.try_iter());
         Ok(out)
@@ -1481,6 +1558,7 @@ mod tests {
         AllowRule {
             hook,
             family: None,
+            protocol: None,
             module: None,
             exe: None,
             cgroup_id: None,
@@ -1539,6 +1617,19 @@ mod tests {
             ..rule(Hook::KernelModuleRequest)
         };
         assert!(kmod.validate().is_ok());
+        let protocol_on_userns = AllowRule {
+            euid: Some(0),
+            protocol: Some(12),
+            ..rule(Hook::UsernsCreate)
+        };
+        assert!(protocol_on_userns.validate().is_err());
+        let socket_protocol = AllowRule {
+            euid: Some(0),
+            family: Some(16),
+            protocol: Some(12),
+            ..rule(Hook::SocketCreate)
+        };
+        assert!(socket_protocol.validate().is_ok());
     }
 
     #[test]
@@ -1546,6 +1637,7 @@ mod tests {
         let r = AllowRule {
             hook: Hook::KernelModuleRequest,
             family: None,
+            protocol: None,
             module: Some("tcp_vegas".into()),
             exe: Some(identity::ExeKey {
                 dev: 0x10301,
@@ -1556,9 +1648,34 @@ mod tests {
             euid: Some(65534),
         };
         let k = r.op_key();
+        assert_eq!(k.len(), 72, "sizeof(struct allow_key)");
         assert_eq!(k[0], 3, "hook code");
-        assert_eq!(&k[8..17], b"tcp_vegas");
-        assert!(k[17..].iter().all(|&x| x == 0));
+        assert!(k[1..16].iter().all(|&x| x == 0), "no protocol, family 0");
+        assert_eq!(&k[16..25], b"tcp_vegas");
+        assert!(k[25..].iter().all(|&x| x == 0));
+        let netfilter = AllowRule {
+            family: Some(16),
+            protocol: Some(12),
+            ..rule(Hook::SocketCreate)
+        }
+        .op_key();
+        assert_eq!(
+            (netfilter[0], netfilter[1]),
+            (1, 1),
+            "socket_create, has_protocol"
+        );
+        assert_eq!(&netfilter[4..8], &16u32.to_ne_bytes());
+        assert_eq!(&netfilter[8..12], &12i32.to_ne_bytes());
+        assert!(netfilter[12..].iter().all(|&x| x == 0));
+        let any_protocol = AllowRule {
+            family: Some(16),
+            ..rule(Hook::SocketCreate)
+        }
+        .op_key();
+        assert_eq!(any_protocol[1], 0, "covers every protocol");
+        assert!(any_protocol[8..12].iter().all(|&x| x == 0));
+        assert_eq!(&userns_op_key(16, Some(12))[4..], &12i32.to_ne_bytes());
+        assert_eq!(&userns_op_key(17, None)[4..], &(-1i32).to_ne_bytes());
         let b = r.id_bytes();
         assert_eq!(b[0], 1 | 2 | 4, "exe, cgroup and euid all required");
         let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
@@ -1599,6 +1716,16 @@ mod tests {
             ..any_module.clone()
         };
         assert_eq!(allow_sets(&[any_module, one_module]).unwrap().len(), 2);
+        let any_protocol = user(1);
+        let one_protocol = AllowRule {
+            protocol: Some(0),
+            ..user(1)
+        };
+        assert_eq!(
+            allow_sets(&[any_protocol, one_protocol]).unwrap().len(),
+            2,
+            "protocol 0 is a protocol, not 'any'"
+        );
     }
 
     #[test]

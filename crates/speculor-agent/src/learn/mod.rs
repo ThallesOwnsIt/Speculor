@@ -15,6 +15,7 @@
 pub mod names;
 mod render;
 pub mod stop;
+pub mod userns;
 
 pub use render::{text, toml};
 
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 use speculor_bpf::allowlist::{AllowSpec, Service};
 use speculor_bpf::guard::{
     self, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, LoadPolicy, MAX_FAMILY,
-    REASON_BLOCKED, REASON_UNTRUSTED, SelfTest, Tier,
+    REASON_BLOCKED, REASON_UNTRUSTED, REASON_USERNS, SelfTest, Tier,
 };
 use speculor_bpf::identity::{self, ExeKey, KeyError};
 use speculor_bpf::ksyms::Ksyms;
@@ -42,25 +43,49 @@ const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 pub struct Operation {
     pub hook: Hook,
     pub family: Option<u32>,
+    /// `socket_create` inside a user namespace (ADR 0006): the protocol,
+    /// which those cuts name.
+    pub protocol: Option<i32>,
     pub module: Option<String>,
+    /// Cut only because the caller is inside a user namespace.
+    pub in_userns: bool,
 }
 
 impl Operation {
     pub fn of(e: &GuardEvent) -> Self {
+        let in_userns = e.hook == Hook::SocketCreate && e.reason & REASON_USERNS != 0;
         Self {
             hook: e.hook,
             family: (e.hook == Hook::SocketCreate).then_some(e.family as u32),
+            protocol: in_userns.then_some(e.protocol),
             // The module requested or loaded, or the file a usermode helper
             // executes.
             module: (e.hook != Hook::SocketCreate && e.hook != Hook::UsernsCreate)
                 .then(|| e.module.clone()),
+            in_userns,
+        }
+    }
+
+    /// The operation an allow rule covers. Learning proposes a protocol
+    /// only for operations cut inside user namespaces.
+    pub fn of_spec(spec: &AllowSpec) -> Self {
+        Self {
+            hook: spec.hook,
+            family: spec.family,
+            protocol: spec.protocol,
+            module: spec.module.clone(),
+            in_userns: spec.protocol.is_some(),
         }
     }
 
     pub fn describe(&self) -> String {
         match (self.hook, self.family, &self.module) {
+            (Hook::SocketCreate, Some(f), _) if self.in_userns => format!(
+                "socket_create {} inside a user namespace",
+                names::socket_name(f, self.protocol)
+            ),
             (Hook::SocketCreate, Some(f), _) => {
-                format!("socket_create {} ({f})", names::family_name(f))
+                format!("socket_create {}", names::socket_name(f, self.protocol))
             }
             (Hook::KernelModuleRequest, _, Some(m)) => format!("kernel_module_request {m}"),
             (Hook::KernelReadFile, _, Some(m)) => format!("module load {m}"),
@@ -356,6 +381,37 @@ impl Learner {
         v
     }
 
+    /// Whether anything created a user namespace during the session. P9
+    /// (ADR 0006) cuts creation only where nothing did.
+    pub fn userns_creation_seen(&self) -> bool {
+        self.obs.values().any(|o| o.op.hook == Hook::UsernsCreate)
+    }
+
+    /// Programs that created user namespaces, most frequent first:
+    /// `(what, count)` for the report.
+    pub fn userns_creators(&self) -> Vec<(String, u64)> {
+        let users = names::users();
+        let mut by: HashMap<String, u64> = HashMap::new();
+        for o in self
+            .obs
+            .values()
+            .filter(|o| o.op.hook == Hook::UsernsCreate)
+        {
+            let prog = o.exe_path.as_ref().map_or_else(
+                || format!("[{}]", o.comms.iter().next().map_or("?", String::as_str)),
+                |p| p.display().to_string(),
+            );
+            let who = match users.get(&o.euid) {
+                Some(n) => format!("{prog} (uid {} {n})", o.euid),
+                None => format!("{prog} (uid {})", o.euid),
+            };
+            *by.entry(who).or_default() += o.count;
+        }
+        let mut v: Vec<(String, u64)> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    }
+
     /// Candidate rules covering every observation.
     pub fn candidates(&self) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
@@ -416,6 +472,7 @@ impl Learner {
             (
                 &a.spec.hook,
                 a.spec.family,
+                a.spec.protocol,
                 &a.spec.module,
                 a.strength,
                 std::cmp::Reverse(a.count),
@@ -423,6 +480,7 @@ impl Learner {
                 .cmp(&(
                     &b.spec.hook,
                     b.spec.family,
+                    b.spec.protocol,
                     &b.spec.module,
                     b.strength,
                     std::cmp::Reverse(b.count),
@@ -516,6 +574,7 @@ fn spec(
     AllowSpec {
         hook: o.op.hook,
         family: o.op.family,
+        protocol: o.op.protocol,
         module: o.op.module.clone(),
         exe,
         service,
@@ -646,6 +705,36 @@ pub struct Candidate {
     pub last_seen: SystemTime,
 }
 
+impl Candidate {
+    /// Why the candidate is written disabled (commented out), if it is.
+    /// `creation_cut`: the learned policy cuts creating user namespaces.
+    pub fn disabled_because(&self, creation_cut: bool) -> Option<&'static str> {
+        if self.strength.coarse() {
+            return Some("Disabled because it is coarse. Uncomment only after review.");
+        }
+        if self.spec.hook == Hook::UsernsCreate && !creation_cut {
+            return Some(
+                "Disabled: creating user namespaces stays open on this host (userns = false),\n\
+                 so this rule changes nothing. To cut creation and allow only this program,\n\
+                 set userns = true and uncomment it. An executable-and-user rule reopens\n\
+                 creation for that user through that program (ADR 0004).",
+            );
+        }
+        if self.spec.protocol.is_some() && self.strength == Strength::ExeUser {
+            // ADR 0006: the user this rule names can start the program and
+            // inject code into it (LD_PRELOAD, ptrace), and would then reach
+            // the operation the cut exists to keep from that same user.
+            return Some(
+                "Disabled: this cut exists to keep unprivileged users away from the operation,\n\
+                 and the user this rule names can start the program and inject code into it.\n\
+                 Prefer running the program as a service (an executable-and-service rule).\n\
+                 Uncomment only after review (ADR 0006).",
+            );
+        }
+        None
+    }
+}
+
 /// Facts about a session, for the report header.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -658,15 +747,27 @@ pub struct Session {
     /// be missing.
     pub unverified: Vec<(Hook, String)>,
     pub dropped: u64,
+    /// User namespaces processes lived in at the start or the end of the
+    /// session (created before it, or still running). `None`: could not be
+    /// checked, so they may exist.
+    pub existing_userns: Option<Vec<userns::ExistingUserns>>,
 }
 
-/// Sets every operation a shield could cut to audit.
+/// Sets every operation a shield could cut to audit: the rare families, and
+/// inside user namespaces the operations P9 cuts there by default.
 pub fn audit_everything(g: &Guard) -> Result<(), String> {
     for (hook, _) in g.plan() {
         let set = match hook {
             Hook::SocketCreate => (0..MAX_FAMILY)
                 .filter(|f| !EVERYDAY_FAMILIES.contains(f))
-                .try_for_each(|f| g.set_socket_family(f, Action::Audit)),
+                .try_for_each(|f| g.set_socket_family(f, Action::Audit))
+                .and_then(|()| {
+                    let inside: Vec<(u32, Option<i32>)> = crate::policy::default_userns_inside()
+                        .iter()
+                        .map(|op| (op.family, op.protocol))
+                        .collect();
+                    g.set_userns_inside(&inside, Action::Audit)
+                }),
             Hook::UsernsCreate => g.set_userns(Action::Audit),
             Hook::KernelModuleRequest => g.set_module_default(Action::Audit),
             Hook::KernelReadFile | Hook::BprmCheck => g.set_load_policy(&LoadPolicy::AUDIT),
@@ -710,6 +811,9 @@ pub fn run(
     audit_everything(&g)?;
     stop::install().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     started(&g.plan());
+    // Containers and sandboxes started before the session create no user
+    // namespace while it runs; look for the ones they live in.
+    let userns_at_start = userns::scan(Path::new("/proc"));
 
     let mut session = Session {
         host: read_trimmed("/proc/sys/kernel/hostname"),
@@ -719,6 +823,7 @@ pub fn run(
         tiers: g.plan(),
         unverified,
         dropped: 0,
+        existing_userns: userns_at_start.clone(),
     };
     let mut learner = Learner::new();
     let deadline = Instant::now() + duration;
@@ -750,6 +855,11 @@ pub fn run(
     }
     session.ended = SystemTime::now();
     session.dropped = g.dropped().unwrap_or(0);
+    session.existing_userns = match (userns_at_start, userns::scan(Path::new("/proc"))) {
+        (Some(a), Some(b)) => Some(userns::merge(a, b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
     drop(g);
     learner.finish();
     write_private(out, &toml(&learner, &session))?;

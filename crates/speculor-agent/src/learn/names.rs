@@ -63,6 +63,71 @@ pub fn family_name(family: u32) -> &'static str {
     FAMILIES.get(family as usize).copied().unwrap_or("AF_?")
 }
 
+/// `AF_NETLINK`.
+pub const AF_NETLINK: u32 = 16;
+
+/// Netlink protocol names, indexed by number (`include/uapi/linux/netlink.h`;
+/// 1 and 17 are unassigned).
+const NETLINK_PROTOCOLS: [Option<&str>; 23] = [
+    Some("NETLINK_ROUTE"),
+    None,
+    Some("NETLINK_USERSOCK"),
+    Some("NETLINK_FIREWALL"),
+    Some("NETLINK_SOCK_DIAG"),
+    Some("NETLINK_NFLOG"),
+    Some("NETLINK_XFRM"),
+    Some("NETLINK_SELINUX"),
+    Some("NETLINK_ISCSI"),
+    Some("NETLINK_AUDIT"),
+    Some("NETLINK_FIB_LOOKUP"),
+    Some("NETLINK_CONNECTOR"),
+    Some("NETLINK_NETFILTER"),
+    Some("NETLINK_IP6_FW"),
+    Some("NETLINK_DNRTMSG"),
+    Some("NETLINK_KOBJECT_UEVENT"),
+    Some("NETLINK_GENERIC"),
+    None,
+    Some("NETLINK_SCSITRANSPORT"),
+    Some("NETLINK_ECRYPTFS"),
+    Some("NETLINK_RDMA"),
+    Some("NETLINK_CRYPTO"),
+    Some("NETLINK_SMC"),
+];
+
+pub fn netlink_protocol_name(protocol: i32) -> Option<&'static str> {
+    usize::try_from(protocol)
+        .ok()
+        .and_then(|p| NETLINK_PROTOCOLS.get(p).copied().flatten())
+}
+
+/// The netlink protocol called `name` in a policy (`netfilter`, `sock-diag`).
+pub fn netlink_protocol_by_name(name: &str) -> Option<i32> {
+    let want = format!("NETLINK_{}", name.to_ascii_uppercase().replace('-', "_"));
+    NETLINK_PROTOCOLS
+        .iter()
+        .position(|n| *n == Some(want.as_str()))
+        .and_then(|p| i32::try_from(p).ok())
+}
+
+/// A socket as a person reads it: `AF_ALG (38)`, or with a protocol,
+/// `AF_NETLINK/NETLINK_NETFILTER (16/12)`.
+pub fn socket_name(family: u32, protocol: Option<i32>) -> String {
+    match protocol {
+        None => format!("{} ({family})", family_name(family)),
+        Some(p) => {
+            let proto = if family == AF_NETLINK {
+                netlink_protocol_name(p).map(str::to_string)
+            } else {
+                None
+            };
+            match proto {
+                Some(n) => format!("{}/{n} ({family}/{p})", family_name(family)),
+                None => format!("{} protocol {p} ({family}/{p})", family_name(family)),
+            }
+        }
+    }
+}
+
 /// User names from `/etc/passwd`, for display.
 pub fn users() -> HashMap<u32, String> {
     std::fs::read_to_string("/etc/passwd")
@@ -226,6 +291,27 @@ mod tests {
         assert_eq!(family_name(17), "AF_PACKET");
         assert_eq!(family_name(45), "AF_MCTP");
         assert_eq!(family_name(63), "AF_?");
+    }
+
+    #[test]
+    fn names_netlink_protocols() {
+        assert_eq!(netlink_protocol_name(12), Some("NETLINK_NETFILTER"));
+        assert_eq!(netlink_protocol_name(0), Some("NETLINK_ROUTE"));
+        assert_eq!(netlink_protocol_name(1), None);
+        assert_eq!(netlink_protocol_name(-1), None);
+        assert_eq!(netlink_protocol_name(99), None);
+        assert_eq!(netlink_protocol_by_name("netfilter"), Some(12));
+        assert_eq!(netlink_protocol_by_name("sock-diag"), Some(4));
+        assert_eq!(netlink_protocol_by_name("nope"), None);
+        assert_eq!(
+            socket_name(16, Some(12)),
+            "AF_NETLINK/NETLINK_NETFILTER (16/12)"
+        );
+        assert_eq!(
+            socket_name(17, Some(768)),
+            "AF_PACKET protocol 768 (17/768)"
+        );
+        assert_eq!(socket_name(38, None), "AF_ALG (38)");
     }
 
     #[test]

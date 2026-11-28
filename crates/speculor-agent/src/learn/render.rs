@@ -9,8 +9,11 @@ use speculor_bpf::allowlist::Service;
 use speculor_bpf::guard::{Hook, MAX_FAMILY};
 
 use super::names::{self, family_name};
-use super::{Candidate, EVERYDAY_FAMILIES, Learner, Session};
-use crate::policy::{Cut, Families, KernelApproval, render_cut, render_kernel, render_spec};
+use super::{Candidate, EVERYDAY_FAMILIES, Learner, Operation, Session};
+use crate::policy::{
+    Cut, Families, KernelApproval, UsernsOp, default_userns_inside, render_cut, render_kernel,
+    render_spec,
+};
 
 fn who(c: &Candidate, users: &HashMap<u32, String>) -> String {
     let uid = |u: &u32| match users.get(u) {
@@ -56,6 +59,7 @@ fn hint(c: &Candidate, users: &HashMap<u32, String>) -> String {
 pub fn toml(learner: &Learner, session: &Session) -> String {
     let users = names::users();
     let candidates = learner.candidates();
+    let cut = learned_cut(learner, session);
     let mut s = String::new();
     let _ = writeln!(s, "# Speculor learned allow rules: CANDIDATES, NOT ACTIVE.");
     let _ = writeln!(s, "# Review every rule before enabling it.");
@@ -100,23 +104,25 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
     let _ = writeln!(
         s,
         "# audited: socket families except unix, inet, inet6 and netlink; user\n\
-         # namespaces; module autoload requests"
+         # namespaces; inside them, {}; module autoload requests",
+        default_userns_inside()
+            .iter()
+            .map(UsernsOp::describe)
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    s.push_str(&cut_section(session));
+    s.push_str(&cut_section(
+        learner,
+        session,
+        &cut,
+        &broken_inside(&candidates, cut.userns),
+        &users,
+    ));
     let mut current = None;
     for c in &candidates {
-        let op = (c.spec.hook, c.spec.family, c.spec.module.clone());
+        let op = Operation::of_spec(&c.spec);
         if current.as_ref() != Some(&op) {
-            let _ = writeln!(
-                s,
-                "\n# ==== {}",
-                super::Operation {
-                    hook: op.0,
-                    family: op.1,
-                    module: op.2.clone(),
-                }
-                .describe()
-            );
+            let _ = writeln!(s, "\n# ==== {}", op.describe());
             current = Some(op);
         }
         let _ = writeln!(s, "\n# {}: {}", c.strength.label(), who(c, &users));
@@ -125,16 +131,17 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
             let _ = writeln!(s, "# note: {note}");
         }
         match render_spec(&c.spec) {
-            Some(table) if c.strength.coarse() => {
-                let _ = writeln!(
-                    s,
-                    "# Disabled because it is coarse. Uncomment only after review."
-                );
-                for line in table.lines() {
-                    let _ = writeln!(s, "# {line}");
+            Some(table) => match c.disabled_because(cut.userns) {
+                Some(why) => {
+                    for line in why.lines() {
+                        let _ = writeln!(s, "# {line}");
+                    }
+                    for line in table.lines() {
+                        let _ = writeln!(s, "# {line}");
+                    }
                 }
-            }
-            Some(table) => s.push_str(&table),
+                None => s.push_str(&table),
+            },
             None => {
                 let _ = writeln!(s, "# (path is not UTF-8 and cannot be written as a rule)");
             }
@@ -220,29 +227,205 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
 }
 
 /// The `[cut]` table a learned policy starts from: everything learning
-/// audited, for the hooks that worked during the session.
-fn cut_section(session: &Session) -> String {
+/// audited, for the hooks that worked during the session. User namespaces
+/// follow P9 (ADR 0006): creating them is cut only if nothing created one
+/// while learning and no process lived in one; the operations P9 names stay
+/// cut inside them either way.
+pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
     let has = |h: Hook| session.tiers.iter().any(|(x, _)| *x == h);
-    let cut = Cut {
+    Cut {
         socket_families: if has(Hook::SocketCreate) {
             Families::Rare
         } else {
             Families::None
         },
-        userns: has(Hook::UsernsCreate),
+        userns: has(Hook::UsernsCreate)
+            && !learner.userns_creation_seen()
+            && session.existing_userns.as_ref().is_some_and(Vec::is_empty),
+        userns_inside: if has(Hook::SocketCreate) {
+            default_userns_inside()
+        } else {
+            Vec::new()
+        },
         module_autoload: has(Hook::KernelModuleRequest),
         risky_modules: Vec::new(),
         blocked_modules: Vec::new(),
         module_integrity: has(Hook::KernelReadFile),
         executor: has(Hook::BprmCheck),
+    }
+}
+
+/// Candidates for operations cut inside user namespaces that are written
+/// disabled: as written, `enforce` denies these programs.
+fn broken_inside(candidates: &[Candidate], creation_cut: bool) -> Vec<&Candidate> {
+    candidates
+        .iter()
+        .filter(|c| c.spec.protocol.is_some() && c.disabled_because(creation_cut).is_some())
+        .collect()
+}
+
+const BANNER: &str = "##########################################################################";
+
+/// The warning about programs `enforce` will deny as written, one line each.
+fn broken_warning(broken: &[&Candidate], users: &HashMap<u32, String>) -> Vec<String> {
+    let mut v = vec![
+        BANNER.to_string(),
+        "!!! WARNING: AS WRITTEN, `speculor enforce` WILL BREAK THESE PROGRAMS !!!".into(),
+        BANNER.to_string(),
+        "While learning, they used an operation that userns_inside cuts inside user".into(),
+        "namespaces (nf_tables configuration, by default). They are usually containers".into(),
+        "that run their own firewall: rootless Docker or podman, LXD or Incus".into(),
+        "unprivileged containers, Kubernetes pods with user namespaces.".into(),
+        String::new(),
+    ];
+    for c in broken {
+        v.push(format!(
+            "  {}: {}, {}x",
+            who(c, users),
+            Operation::of_spec(&c.spec).describe(),
+            c.count
+        ));
+    }
+    v.extend(
+        [
+            "",
+            "userns_inside keeps this cut for every other process, and the rules that",
+            "would let these programs through are written DISABLED below (each says why).",
+            "Decide for each one before enforcing:",
+            "  1. Enable its rule (uncomment it): the program keeps working; the rule's",
+            "     note says who else could then reach the operation through it.",
+            "  2. Leave it disabled: the program is denied (a container's firewall or",
+            "     network setup fails); nothing else changes.",
+            "  3. Remove the operation from userns_inside: nothing breaks, and every",
+            "     unprivileged user on this host can reach it again through a user",
+            "     namespace (for nf_tables: the path of the most common exploits).",
+            BANNER,
+        ]
+        .map(String::from),
+    );
+    v
+}
+
+/// Where user namespaces were seen in use: one line each.
+fn userns_users(learner: &Learner, session: &Session, users: &HashMap<u32, String>) -> Vec<String> {
+    let uid = |u: u32| match users.get(&u) {
+        Some(n) => format!("uid {u} {n}"),
+        None if u == u32::MAX => "uid ?".into(),
+        None => format!("uid {u}"),
     };
-    format!(
+    let mut v = Vec::new();
+    if let Some(existing) = &session.existing_userns
+        && !existing.is_empty()
+    {
+        v.push(
+            "Living in a user namespace when the session started or ended (created before it;"
+                .into(),
+        );
+        v.push("cutting creation would break them at their next restart or at boot):".into());
+        for e in existing.iter().take(8) {
+            let progs: Vec<String> = e
+                .examples
+                .iter()
+                .map(|(_, p, u)| format!("{p} ({})", uid(*u)))
+                .collect();
+            v.push(format!(
+                "  user:[{}]: {}; {} process{}",
+                e.inode,
+                progs.join(", "),
+                e.processes,
+                if e.processes == 1 { "" } else { "es" }
+            ));
+        }
+        if existing.len() > 8 {
+            v.push(format!("  ... and {} more namespaces", existing.len() - 8));
+        }
+    }
+    let creators = learner.userns_creators();
+    if !creators.is_empty() {
+        v.push("Created during the session:".into());
+        for (who, n) in creators.iter().take(8) {
+            v.push(format!("  {who}: {n}x"));
+        }
+        if creators.len() > 8 {
+            v.push(format!("  ... and {} more", creators.len() - 8));
+        }
+    }
+    v
+}
+
+fn comment(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|l| {
+            if l.is_empty() {
+                "#\n".to_string()
+            } else {
+                format!("# {l}\n")
+            }
+        })
+        .collect()
+}
+
+fn cut_section(
+    learner: &Learner,
+    session: &Session,
+    cut: &Cut,
+    broken: &[&Candidate],
+    users: &HashMap<u32, String>,
+) -> String {
+    let mut s = String::from(
         "\n# ==== What `speculor enforce` denies unless an allow rule below matches.\n\
          # Rehearse first with `speculor enforce --observe`. risky_modules is a shield\n\
          # decision (P9): while it is empty, module requests by kernel threads are\n\
-         # never denied, and unprivileged processes without a rule still are.\n{}",
-        render_cut(&cut)
-    )
+         # never denied, and unprivileged processes without a rule still are.\n#\n",
+    );
+    if !broken.is_empty() {
+        s += &comment(&broken_warning(broken, users));
+        s += "#\n";
+    }
+    let span = names::span(
+        session
+            .ended
+            .duration_since(session.started)
+            .unwrap_or_default(),
+    );
+    let userns_hook = session.tiers.iter().any(|(h, _)| *h == Hook::UsernsCreate);
+    if cut.userns {
+        let lines: Vec<String> = [
+            BANNER.to_string(),
+            "!!! WARNING: CREATING USER NAMESPACES WILL BE DENIED (userns = true) !!!".into(),
+            BANNER.to_string(),
+            format!("Nothing created a user namespace during this session ({span}), and no"),
+            "process lived in one at its start or its end. Programs that create one only".into(),
+            "at boot, during upgrades or from periodic jobs were not seen. Before".into(),
+            "enforcing, learn across a reboot and an upgrade, or rehearse with".into(),
+            "`speculor enforce --observe` for some days.".into(),
+            "If something breaks while enforcing, its denial names the program. Then:".into(),
+            "  - stop cutting creation at once: sudo kill -USR1 <pid of speculor enforce>".into(),
+            "    (the operations in userns_inside stay cut);".into(),
+            "  - or allow that program below and reload: sudo kill -HUP <pid>.".into(),
+            BANNER.to_string(),
+        ]
+        .into();
+        s += &comment(&lines);
+    } else if !userns_hook {
+        s += "# userns_create does not work on this kernel, so creating user namespaces\n\
+              # cannot be cut here; userns_inside is the protection.\n";
+    } else if session.existing_userns.is_none() {
+        s += "# userns = false: whether processes live in user namespaces could not be\n\
+              # checked (/proc was unreadable), so creating them stays open.\n";
+    } else {
+        s += "# userns = false: user namespaces are in use on this host, so creating them\n\
+              # stays open; userns_inside cuts operations inside them instead (P9).\n";
+        s += &comment(&userns_users(learner, session, users));
+    }
+    if !cut.userns_inside.is_empty() {
+        s += "#\n# userns_inside: cut for callers inside a user namespace, whatever created it.\n\
+              # Unprivileged users reach these only through a user namespace; the rest of\n\
+              # the system keeps them. More operations (e.g. netlink-route, 17/*) are your\n\
+              # choice: they break more sandboxes and containers.\n";
+    }
+    s + &render_cut(cut)
 }
 
 /// Text summary for the terminal.
@@ -256,10 +439,14 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
             .duration_since(session.started)
             .unwrap_or_default(),
     );
-    let coarse = candidates.iter().filter(|c| c.strength.coarse()).count();
+    let cut = learned_cut(learner, session);
+    let disabled = candidates
+        .iter()
+        .filter(|c| c.disabled_because(cut.userns).is_some())
+        .count();
     let _ = writeln!(
         s,
-        "Learned for {span}: {} events ({} lost), {} candidate rules ({coarse} coarse, written disabled).",
+        "Learned for {span}: {} events ({} lost), {} candidate rules ({disabled} written disabled).",
         learner.events,
         session.dropped,
         candidates.len()
@@ -267,24 +454,35 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
     for (hook, why) in &session.unverified {
         let _ = writeln!(s, "WARNING: {} failed its self-test: {why}", hook.name());
     }
+    let broken = broken_inside(&candidates, cut.userns);
+    if !broken.is_empty() {
+        let _ = writeln!(s);
+        for line in broken_warning(&broken, &users) {
+            let _ = writeln!(s, "{line}");
+        }
+        let _ = writeln!(s, "(The same warning is at the top of {}.)", out.display());
+    }
     let mut by_op: BTreeMap<String, Vec<&Candidate>> = BTreeMap::new();
     for c in &candidates {
-        let op = super::Operation {
-            hook: c.spec.hook,
-            family: c.spec.family,
-            module: c.spec.module.clone(),
-        };
-        by_op.entry(op.describe()).or_default().push(c);
+        by_op
+            .entry(Operation::of_spec(&c.spec).describe())
+            .or_default()
+            .push(c);
     }
     for (op, cs) in &by_op {
         let _ = writeln!(s, "\n{op}");
         for c in cs {
             let _ = writeln!(
                 s,
-                "  {:>6}x  {}  [{}]",
+                "  {:>6}x  {}  [{}{}]",
                 c.count,
                 who(c, &users),
-                c.strength.label()
+                c.strength.label(),
+                if c.disabled_because(cut.userns).is_some() && !c.strength.coarse() {
+                    ", written disabled"
+                } else {
+                    ""
+                }
             );
             for note in &c.notes {
                 let _ = writeln!(s, "           note: {note}");
@@ -366,6 +564,42 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
     }
     if !unused.is_empty() {
         let _ = writeln!(s, "Never used while learning: {}.", unused.join(", "));
+    }
+    if session.tiers.iter().any(|(h, _)| *h == Hook::UsernsCreate) {
+        if cut.userns {
+            let _ = writeln!(
+                s,
+                "User namespaces: none created and none in use, so the policy CUTS creating them \
+                 (userns = true).\nWARNING: programs that create one only at boot, during upgrades \
+                 or from periodic jobs were not seen in {span}. Learn across a reboot and an \
+                 upgrade, or rehearse with `speculor enforce --observe`, before enforcing."
+            );
+        } else if session.existing_userns.is_none() {
+            let _ = writeln!(
+                s,
+                "User namespaces: could not check which processes live in one, so creating them \
+                 stays OPEN (userns = false)."
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "User namespaces: in use on this host, so creating them stays OPEN (userns = false)."
+            );
+            for line in userns_users(learner, session, &users) {
+                let _ = writeln!(s, "  {line}");
+            }
+        }
+    }
+    if !cut.userns_inside.is_empty() {
+        let _ = writeln!(
+            s,
+            "Cut inside user namespaces: {}.",
+            cut.userns_inside
+                .iter()
+                .map(UsernsOp::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     let _ = writeln!(
         s,

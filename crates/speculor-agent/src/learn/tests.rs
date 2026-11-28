@@ -155,6 +155,7 @@ fn candidates_file_enables_only_strong_rules() {
         tiers: vec![(Hook::SocketCreate, Tier::T1b)],
         unverified: vec![],
         dropped: 0,
+        existing_userns: Some(vec![]),
     };
     let text = toml(&l, &session);
     let policy = crate::policy::parse_policy(&text).unwrap();
@@ -165,7 +166,7 @@ fn candidates_file_enables_only_strong_rules() {
     let strong: Vec<_> = l
         .candidates()
         .into_iter()
-        .filter(|c| !c.strength.coarse())
+        .filter(|c| c.disabled_because(cut.userns).is_none())
         .map(|c| c.spec)
         .collect();
     assert_eq!(specs, strong, "{text}");
@@ -177,15 +178,225 @@ fn operations_describe_themselves() {
     let op = Operation {
         hook: Hook::SocketCreate,
         family: Some(38),
+        protocol: None,
         module: None,
+        in_userns: false,
     };
     assert_eq!(op.describe(), "socket_create AF_ALG (38)");
     let op = Operation {
         hook: Hook::KernelModuleRequest,
         family: None,
+        protocol: None,
         module: Some("net-pf-38".into()),
+        in_userns: false,
     };
     assert_eq!(op.describe(), "kernel_module_request net-pf-38");
+    let op = Operation {
+        hook: Hook::SocketCreate,
+        family: Some(16),
+        protocol: Some(12),
+        module: None,
+        in_userns: true,
+    };
+    assert_eq!(
+        op.describe(),
+        "socket_create AF_NETLINK/NETLINK_NETFILTER (16/12) inside a user namespace"
+    );
+}
+
+fn session(tiers: Vec<(Hook, Tier)>) -> Session {
+    Session {
+        host: "h".into(),
+        kernel: "k".into(),
+        started: UNIX_EPOCH,
+        ended: UNIX_EPOCH + Duration::from_secs(60),
+        tiers,
+        unverified: vec![],
+        dropped: 0,
+        existing_userns: Some(vec![]),
+    }
+}
+
+const ALL_TIERS: [(Hook, Tier); 5] = [
+    (Hook::SocketCreate, Tier::T1b),
+    (Hook::UsernsCreate, Tier::T1b),
+    (Hook::KernelModuleRequest, Tier::T1b),
+    (Hook::KernelReadFile, Tier::T1b),
+    (Hook::BprmCheck, Tier::T1b),
+];
+
+#[test]
+fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
+    // P9 (ADR 0006): the hybrid default.
+    let quiet = Learner::default();
+    let s = session(ALL_TIERS.to_vec());
+    let cut = render::learned_cut(&quiet, &s);
+    assert!(cut.userns, "nothing created one: creation is cut");
+    assert_eq!(cut.userns_inside, crate::policy::default_userns_inside());
+    let text = toml(&quiet, &s);
+    assert!(
+        text.contains("userns = true") && text.contains("sudo kill -USR1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("!!! WARNING: CREATING USER NAMESPACES WILL BE DENIED (userns = true) !!!"),
+        "{text}"
+    );
+    let parsed = crate::policy::parse_policy(&text).unwrap().cut.unwrap();
+    assert_eq!(parsed, cut, "what is written is what is meant");
+    assert!(has_line(
+        &render::text(&quiet, &s, Path::new("x")),
+        "CUTS creating"
+    ));
+
+    let me = std::fs::canonicalize("/proc/self/exe").unwrap();
+    let Some(e) = event(Hook::UsernsCreate, &me, std::process::id(), 1000, NO_CGROUP) else {
+        return;
+    };
+    let mut busy = Learner::default();
+    busy.record(&e, UNIX_EPOCH);
+    let cut = render::learned_cut(&busy, &s);
+    assert!(!cut.userns, "something created one: creation stays open");
+    assert_eq!(
+        cut.userns_inside,
+        crate::policy::default_userns_inside(),
+        "and the operations inside stay cut"
+    );
+    let text = toml(&busy, &s);
+    assert!(
+        text.contains("userns = false") && text.contains("Created during the session:"),
+        "{text}"
+    );
+    let policy = crate::policy::parse_policy(&text).unwrap();
+    assert!(
+        policy.allow.iter().all(|a| a.hook != Hook::UsernsCreate),
+        "with creation open, a userns_create rule would change nothing: written disabled\n{text}"
+    );
+    assert!(has_line(
+        &render::text(&busy, &s, Path::new("x")),
+        "stays OPEN"
+    ));
+
+    let no_userns_hook = session(vec![(Hook::SocketCreate, Tier::T1b)]);
+    assert!(
+        !render::learned_cut(&quiet, &no_userns_hook).userns,
+        "creation cannot be cut where its hook does not run (5.15)"
+    );
+    assert!(
+        !render::learned_cut(&quiet, &no_userns_hook)
+            .userns_inside
+            .is_empty(),
+        "the operations inside still can: they use socket_create"
+    );
+}
+
+#[test]
+fn rules_for_operations_inside_user_namespaces_name_the_protocol() {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    let Some(mut e) = event(Hook::SocketCreate, &env, GONE, 1000, NO_CGROUP) else {
+        return;
+    };
+    if !eligible(&env) {
+        return;
+    }
+    e.family = 16;
+    e.protocol = 12;
+    e.reason = speculor_bpf::guard::REASON_USERNS;
+    e.exe_path = Some(env.clone());
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    let c = l.candidates();
+    assert_eq!(c.len(), 1, "{c:#?}");
+    assert_eq!((c[0].spec.family, c[0].spec.protocol), (Some(16), Some(12)));
+    assert_eq!(c[0].strength, Strength::ExeUser);
+    assert!(
+        c[0].disabled_because(true).is_some(),
+        "the user it names could inject into the program: written disabled"
+    );
+    let text = toml(&l, &session(ALL_TIERS.to_vec()));
+    assert!(
+        text.contains("inside a user namespace") && text.contains("# protocol = 12"),
+        "{text}"
+    );
+}
+
+#[test]
+fn namespaces_created_before_the_session_keep_creation_open() {
+    // A container started before learning lives in its user namespace and
+    // creates none while learning; cutting creation would break it at its
+    // next restart.
+    let quiet = Learner::default();
+    let mut s = session(ALL_TIERS.to_vec());
+    s.existing_userns = Some(vec![userns::ExistingUserns {
+        inode: 4026532200,
+        processes: 12,
+        examples: vec![(4000, "/usr/bin/podman".into(), 1000)],
+    }]);
+    let cut = render::learned_cut(&quiet, &s);
+    assert!(!cut.userns, "a namespace exists: creation stays open");
+    assert!(!cut.userns_inside.is_empty());
+    let text = toml(&quiet, &s);
+    assert!(
+        text.contains("Living in a user namespace when the session started or ended")
+            && text.contains("user:[4026532200]: /usr/bin/podman (uid 1000")
+            && text.contains("12 processes"),
+        "{text}"
+    );
+    assert!(!text.contains("WILL BE DENIED"), "{text}");
+    let summary = render::text(&quiet, &s, Path::new("x"));
+    assert!(has_line(&summary, "stays OPEN") && has_line(&summary, "/usr/bin/podman"));
+
+    s.existing_userns = None;
+    assert!(
+        !render::learned_cut(&quiet, &s).userns,
+        "could not look: creation stays open"
+    );
+    assert!(toml(&quiet, &s).contains("could not be\n# checked"));
+}
+
+#[test]
+fn programs_enforce_would_break_are_announced_loudly() {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    if !eligible(&env) {
+        return;
+    }
+    let Some(mut e) = event(Hook::SocketCreate, &env, GONE, 1000, NO_CGROUP) else {
+        return;
+    };
+    e.family = 16;
+    e.protocol = 12;
+    e.reason = speculor_bpf::guard::REASON_USERNS;
+    e.exe_path = Some(env.clone());
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    let s = session(ALL_TIERS.to_vec());
+    let text = toml(&l, &s);
+    let warning = text
+        .find("!!! WARNING: AS WRITTEN, `speculor enforce` WILL BREAK THESE PROGRAMS !!!")
+        .expect("warning present");
+    let cut_table = text.find("\n[cut]").expect("cut table");
+    assert!(warning < cut_table, "the warning comes before the policy");
+    assert!(
+        text.contains(&format!("{} for uid 1000", env.display()))
+            && text.contains("Enable its rule")
+            && text.contains("Remove the operation from userns_inside"),
+        "{text}"
+    );
+    let summary = render::text(&l, &s, Path::new("out.toml"));
+    assert!(
+        summary.contains("WILL BREAK THESE PROGRAMS")
+            && summary.contains("same warning is at the top of out.toml"),
+        "{summary}"
+    );
+    let quiet = toml(&Learner::default(), &s);
+    assert!(
+        !quiet.contains("WILL BREAK"),
+        "no warning without such programs"
+    );
+}
+
+fn has_line(s: &str, needle: &str) -> bool {
+    s.lines().any(|l| l.contains(needle))
 }
 
 #[test]
@@ -226,7 +437,9 @@ fn kernel_threads_are_labelled() {
         op: Operation {
             hook: Hook::KernelModuleRequest,
             family: None,
+            protocol: None,
             module: Some("crypto-aes".into()),
+            in_userns: false,
         },
         key: None,
         fs_magic: 0,

@@ -233,6 +233,7 @@ fn request_matrix(
     let rule = AllowRule {
         hook: Hook::KernelModuleRequest,
         family: None,
+        protocol: None,
         module: Some("net-pf-19".into()),
         exe: Some(app_key),
         cgroup_id: None,

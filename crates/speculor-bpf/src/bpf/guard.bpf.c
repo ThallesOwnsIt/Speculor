@@ -9,7 +9,8 @@
  * The loader enables at most one program per hook.
  *
  * Hooks:
- *   socket_create          address family, type, protocol (scalars)
+ *   socket_create          address family, type, protocol (scalars); also the
+ *                          operations cut inside user namespaces (P9, ADR 0006)
  *   userns_create          creation of a user namespace (kernel 6.1+)
  *   kernel_module_request  module autoload, by requested name; with the
  *                          matrix enabled, decided by origin (ADR 0005)
@@ -94,6 +95,9 @@ enum guard_reason {
 	GR_UNTRUSTED = 2,
 	/* kernel_read_file: an active shield blocks this module. */
 	GR_BLOCKED = 4,
+	/* socket_create: cut only because the caller is inside a user
+	 * namespace (userns_inside, ADR 0006). */
+	GR_USERNS = 8,
 };
 
 enum guard_event_kind {
@@ -204,13 +208,18 @@ _Static_assert(sizeof(struct guard_event) == 624, "struct guard_event layout cha
  */
 struct allow_key {
 	__u8 hook;
-	__u8 reserved[3];
+	/* socket_create: 1 when the rule names a protocol, 0 for any protocol. */
+	__u8 has_protocol;
+	__u8 reserved[2];
 	/* socket_create: the address family; 0 otherwise. */
 	__u32 family;
+	/* socket_create, when has_protocol: the protocol. */
+	__s32 protocol;
+	__u32 reserved2;
 	char module[MODULE_NAME_LEN];
 };
 
-_Static_assert(sizeof(struct allow_key) == 64, "struct allow_key layout changed");
+_Static_assert(sizeof(struct allow_key) == 72, "struct allow_key layout changed");
 
 /* Who an allow rule lets through: every fact set in `match` must agree. */
 struct allow_id {
@@ -259,6 +268,28 @@ struct {
 	__type(key, __u32);
 	__type(value, __u8);
 } userns_rule SEC(".maps");
+
+/*
+ * Socket operations cut for callers inside a user namespace (P9, ADR 0006),
+ * by family and protocol; USERNS_ANY_PROTOCOL covers every protocol of the
+ * family. These are capability-gated surfaces (nf_tables needs
+ * CAP_NET_ADMIN) that an unprivileged user reaches only through a user
+ * namespace; callers in the initial user namespace keep them. Layout
+ * mirrored by src/guard.rs.
+ */
+#define USERNS_ANY_PROTOCOL (-1)
+
+struct userns_op {
+	__u32 family;
+	__s32 protocol;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, struct userns_op);
+	__type(value, __u8);
+} userns_inside SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -521,14 +552,25 @@ static __always_inline int set_allows(const struct allow_key *key, const struct 
 	return 0;
 }
 
-/* One hash lookup per operation (two for modules: exact name, then any). */
-static __always_inline int allowlisted(__u8 hook, __u32 family, const union module_name *module,
-				       const struct identity *id)
+/*
+ * One hash lookup per operation, two for sockets (this protocol, then any
+ * protocol of the family) and for modules (this name, then any module).
+ */
+static __always_inline int allowlisted(__u8 hook, __u32 family, int protocol,
+				       const union module_name *module, const struct identity *id)
 {
 	struct allow_key key = {};
 
 	key.hook = hook;
 	key.family = family;
+	if (hook == GH_SOCKET_CREATE) {
+		key.has_protocol = 1;
+		key.protocol = protocol;
+		if (set_allows(&key, id))
+			return 1;
+		key.has_protocol = 0;
+		key.protocol = 0;
+	}
 	if (hook == GH_KERNEL_MODULE_REQUEST) {
 		__builtin_memcpy(key.module, module->c, MODULE_NAME_LEN);
 		if (set_allows(&key, id))
@@ -777,7 +819,7 @@ static __always_inline void event_output(struct guard_event *e)
 
 static __always_inline void socket_event(const struct caller *c, const struct identity *id, __u8 kind,
 					 __u8 tier, __u8 action, __u8 allowed, int family, int type,
-					 int protocol)
+					 int protocol, __u8 reason)
 {
 	struct guard_event *e = event_start(c, id, kind, GH_SOCKET_CREATE, tier, action, allowed);
 
@@ -786,7 +828,31 @@ static __always_inline void socket_event(const struct caller *c, const struct id
 	e->family = family;
 	e->type = type;
 	e->protocol = protocol;
+	e->reason = reason;
 	bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * The rule for a socket a caller inside a user namespace asks for (ADR
+ * 0006), or 0. The credentials are the ones the kernel checks the
+ * operation against: a socket created before entering the namespace
+ * belongs to the old network namespace, where the caller holds nothing.
+ */
+static __always_inline __u8 *userns_inside_rule(int family, int protocol)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct userns_op op = {};
+	__u8 *action;
+
+	if (BPF_CORE_READ(task, cred, user_ns, level) == 0)
+		return 0;
+	op.family = family;
+	op.protocol = protocol;
+	action = bpf_map_lookup_elem(&userns_inside, &op);
+	if (action)
+		return action;
+	op.protocol = USERNS_ANY_PROTOCOL;
+	return bpf_map_lookup_elem(&userns_inside, &op);
 }
 
 static __always_inline int guard_socket(int family, int type, int protocol, int kern, __u8 tier)
@@ -796,6 +862,7 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 	struct caller c = {};
 	__u8 *action;
 	__u8 allowed;
+	__u8 reason = 0;
 	__u32 key;
 
 	/* Sockets the kernel creates for itself are never filtered. */
@@ -804,19 +871,24 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 	caller_load(&c);
 	if (caller_is(&c, c.canary_tgid)) {
 		identity_load(&id);
-		socket_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, family, type, protocol);
+		socket_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, family, type, protocol, 0);
 	}
 
 	if (family < 0 || family >= MAX_FAMILY)
 		return 0;
 	key = family;
 	action = bpf_map_lookup_elem(&socket_rules, &key);
+	if (!action || *action == GA_NONE) {
+		/* Not cut for everyone; maybe inside user namespaces. */
+		action = userns_inside_rule(family, protocol);
+		reason = GR_USERNS;
+	}
 	if (!action || *action == GA_NONE || !in_scope(&c))
 		return 0;
 
 	identity_load(&id);
-	allowed = allowlisted(GH_SOCKET_CREATE, family, &none, &id);
-	socket_event(&c, &id, GE_DECISION, tier, *action, allowed, family, type, protocol);
+	allowed = allowlisted(GH_SOCKET_CREATE, family, protocol, &none, &id);
+	socket_event(&c, &id, GE_DECISION, tier, *action, allowed, family, type, protocol, reason);
 	return verdict(*action == GA_DENY && !allowed);
 }
 
@@ -870,7 +942,7 @@ static __always_inline int guard_userns(__u8 tier)
 		return 0;
 
 	identity_load(&id);
-	allowed = allowlisted(GH_USERNS_CREATE, 0, &none, &id);
+	allowed = allowlisted(GH_USERNS_CREATE, 0, 0, &none, &id);
 	userns_event(&c, &id, GE_DECISION, tier, *action, allowed);
 	return verdict(*action == GA_DENY && !allowed);
 }
@@ -952,7 +1024,7 @@ static __always_inline int kmod_matrix_decide(void *ctx, const struct caller *c,
 	risky = module_risky(name) ? 1 : 0;
 	identity_load(&id);
 	if (!(of.flags & OR_KTHREAD)) {
-		allowed = allowlisted(GH_KERNEL_MODULE_REQUEST, 0, name, &id);
+		allowed = allowlisted(GH_KERNEL_MODULE_REQUEST, 0, 0, name, &id);
 		if (of.flags & OR_CAP_SYS_MODULE) {
 			kclass = KC_USER_PRIV;
 			action = risky ? m->user_priv[1] : m->user_priv[0];
@@ -1012,7 +1084,7 @@ static __always_inline int guard_kmod(void *ctx, const char *requested, __u8 tie
 		return 0;
 
 	identity_load(&id);
-	allowed = allowlisted(GH_KERNEL_MODULE_REQUEST, 0, &name, &id);
+	allowed = allowlisted(GH_KERNEL_MODULE_REQUEST, 0, 0, &name, &id);
 	kmod_event(ctx, &c, &id, GE_DECISION, tier, *action, allowed, &name, 0, 0);
 	return verdict(*action == GA_DENY && !allowed);
 }

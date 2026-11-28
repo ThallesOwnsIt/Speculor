@@ -6,8 +6,10 @@
 //! Each case runs a child that tries the operation and reports the outcome.
 //!
 //! Usage: allowlist <work directory on ext4 or btrfs>
-//! Child modes (used by this lab and by `scripts/vm-learn.sh`):
-//! `--child-alg`, `--child-userns`, `--child-socket <family> [type] [protocol]`,
+//! Child modes (used by this lab and by `scripts/vm-learn.sh` and
+//! `scripts/vm-userns.sh`): `--child-alg`, `--child-userns`,
+//! `--child-socket <family> [type] [protocol]`,
+//! `--child-userns-socket <family> [type] [protocol]`,
 //! `--child-alg-bind <type> <name>`.
 //! `scripts/vm-allowlist.sh` prepares the filesystems and runs it.
 
@@ -36,6 +38,11 @@ fn main() -> ExitCode {
         Some("--child-userns") => child_userns(),
         Some("--child-alg-on") => child_alg_on(args.get(2).map(Path::new)),
         Some("--child-socket") => child_socket(
+            args.get(2).and_then(|f| f.parse().ok()),
+            args.get(3).and_then(|t| t.parse().ok()).unwrap_or(2),
+            args.get(4).and_then(|p| p.parse().ok()),
+        ),
+        Some("--child-userns-socket") => child_userns_socket(
             args.get(2).and_then(|f| f.parse().ok()),
             args.get(3).and_then(|t| t.parse().ok()).unwrap_or(2),
             args.get(4).and_then(|p| p.parse().ok()),
@@ -80,6 +87,24 @@ fn child_socket(family: Option<i32>, kind: i32, protocol: Option<i32>) -> ExitCo
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => ExitCode::from(DENIED as u8),
         Err(_) => ExitCode::from(2),
     }
+}
+
+/// Enters a new user and network namespace, as an unprivileged exploit does
+/// to gain CAP_NET_ADMIN there, then asks for a socket like `--child-socket`
+/// (e.g. 16 3 12: netlink, NETLINK_NETFILTER, which configures nf_tables).
+/// Exit 0 if created, 1 if the socket was denied, 3 if the namespaces could
+/// not be created (EPERM: user namespace creation cut), 2 otherwise.
+#[allow(unsafe_code)]
+fn child_userns_socket(family: Option<i32>, kind: i32, protocol: Option<i32>) -> ExitCode {
+    // SAFETY: unshare takes a flag word and touches no memory of ours. This
+    // process is single-threaded, as CLONE_NEWUSER requires.
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => ExitCode::from(3),
+            _ => ExitCode::from(2),
+        };
+    }
+    child_socket(family, kind, protocol)
 }
 
 /// Binds an AF_ALG socket to `name` of `kind` ("aead", "skcipher"), which
@@ -242,6 +267,7 @@ fn rule(hook: Hook, exe: ExeKey) -> AllowRule {
     AllowRule {
         hook,
         family: (hook == Hook::SocketCreate).then_some(AF_ALG),
+        protocol: None,
         module: None,
         exe: Some(exe),
         cgroup_id: None,
@@ -439,6 +465,7 @@ fn automatic(lab: &mut Lab, work: &Path, allowed: &Path, old_key: ExeKey) {
         AllowSpec {
             hook: Hook::SocketCreate,
             family: Some(AF_ALG),
+            protocol: None,
             module: None,
             exe: Some(allowed.to_path_buf()),
             service: None,
@@ -447,6 +474,7 @@ fn automatic(lab: &mut Lab, work: &Path, allowed: &Path, old_key: ExeKey) {
         AllowSpec {
             hook: Hook::SocketCreate,
             family: Some(AF_ALG),
+            protocol: None,
             module: None,
             exe: Some(allowed.to_path_buf()),
             service: Some(Service::Cgroup(TEST_CGROUP.into())),

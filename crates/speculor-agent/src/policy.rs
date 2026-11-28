@@ -8,11 +8,11 @@
 //! unit = "iwd.service"
 //! ```
 //!
-//! Fields: `hook` (required), `family` (socket_create), `module`
-//! (kernel_module_request), `exe`, one of `unit` or `cgroup`, and `euid`.
-//! A rule needs `unit`, `cgroup` or `euid`; `exe` never stands alone
-//! (ADR 0004). Unknown fields are errors, so a typo cannot silently widen
-//! or narrow a rule.
+//! Fields: `hook` (required), `family` and optionally `protocol`
+//! (socket_create), `module` (kernel_module_request), `exe`, one of `unit`
+//! or `cgroup`, and `euid`. A rule needs `unit`, `cgroup` or `euid`; `exe`
+//! never stands alone (ADR 0004). Unknown fields are errors, so a typo
+//! cannot silently widen or narrow a rule.
 //!
 //! What gets cut, i.e. denied unless an allow rule matches, is in `[cut]`;
 //! nothing is cut without it. Approved kernel-thread requests (ADR 0005)
@@ -21,7 +21,8 @@
 //! ```toml
 //! [cut]
 //! socket_families = "rare"     # all but unix, inet, inet6, netlink; or [38, 19]
-//! userns = true
+//! userns = true                # creating user namespaces
+//! userns_inside = ["netlink-netfilter"]  # cut inside user namespaces (ADR 0006)
 //! module_autoload = true       # the request matrix of ADR 0005
 //! risky_modules = ["net-pf-38", "algif-*"]
 //! blocked_modules = []         # refused at load, whoever asks
@@ -37,7 +38,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use speculor_bpf::allowlist::{AllowSpec, Service};
-use speculor_bpf::guard::{Hook, MAX_FAMILY, MODULE_NAME_LEN};
+use speculor_bpf::guard::{Hook, MAX_FAMILY, MODULE_NAME_LEN, USERNS_INSIDE_MAX};
+
+use crate::learn::names::{self, AF_NETLINK};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +59,8 @@ struct CutEntry {
     socket_families: Option<FamiliesEntry>,
     #[serde(default)]
     userns: bool,
+    #[serde(default)]
+    userns_inside: Vec<String>,
     #[serde(default)]
     module_autoload: bool,
     #[serde(default)]
@@ -104,11 +109,90 @@ impl Families {
     }
 }
 
+/// A socket operation cut for callers inside a user namespace (ADR 0006).
+/// Written `netlink-netfilter`, or `16/12`, or `17/*` for every protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UsernsOp {
+    pub family: u32,
+    /// `None`: every protocol of the family.
+    pub protocol: Option<i32>,
+}
+
+impl UsernsOp {
+    /// nf_tables configuration (`NETLINK_NETFILTER`).
+    pub const NETFILTER: Self = Self {
+        family: AF_NETLINK,
+        protocol: Some(12),
+    };
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let bad = || {
+            format!(
+                "cut.userns_inside: {s:?} is not \"netlink-<protocol>\" or \"<family>/<protocol>\" \
+                 (protocol may be *)"
+            )
+        };
+        let op = if let Some(name) = s.strip_prefix("netlink-") {
+            Self {
+                family: AF_NETLINK,
+                protocol: Some(names::netlink_protocol_by_name(name).ok_or_else(bad)?),
+            }
+        } else {
+            let (f, p) = s.split_once('/').ok_or_else(bad)?;
+            Self {
+                family: f.trim().parse().map_err(|_| bad())?,
+                protocol: match p.trim() {
+                    "*" => None,
+                    p => Some(p.parse().map_err(|_| bad())?),
+                },
+            }
+        };
+        if op.family >= MAX_FAMILY {
+            return Err(format!(
+                "cut.userns_inside: socket family {} is out of range",
+                op.family
+            ));
+        }
+        Ok(op)
+    }
+
+    /// The policy spelling: a name when there is one.
+    pub fn name(&self) -> String {
+        match (self.family, self.protocol) {
+            (AF_NETLINK, Some(p)) if names::netlink_protocol_name(p).is_some() => format!(
+                "netlink-{}",
+                names::netlink_protocol_name(p)
+                    .unwrap_or_default()
+                    .trim_start_matches("NETLINK_")
+                    .to_ascii_lowercase()
+                    .replace('_', "-")
+            ),
+            (f, Some(p)) => format!("{f}/{p}"),
+            (f, None) => format!("{f}/*"),
+        }
+    }
+
+    /// For people: `AF_NETLINK/NETLINK_NETFILTER (16/12)`.
+    pub fn describe(&self) -> String {
+        names::socket_name(self.family, self.protocol)
+    }
+}
+
+/// The operations P9 (ADR 0006) cuts inside user namespaces by default:
+/// the ones that are clearly dangerous and rarely legitimate there. The rest
+/// is the operator's choice.
+pub fn default_userns_inside() -> Vec<UsernsOp> {
+    vec![UsernsOp::NETFILTER]
+}
+
 /// What a policy denies unless an allow rule matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cut {
     pub socket_families: Families,
+    /// Creating user namespaces.
     pub userns: bool,
+    /// Socket operations denied to callers inside a user namespace.
+    pub userns_inside: Vec<UsernsOp>,
     /// The ADR 0005 request matrix for module autoload.
     pub module_autoload: bool,
     pub risky_modules: Vec<String>,
@@ -177,9 +261,22 @@ pub fn parse_policy(text: &str) -> Result<Policy, String> {
                 }
                 check_module_pattern(p, "cut.blocked_modules")?;
             }
+            let mut userns_inside = Vec::new();
+            for s in &c.userns_inside {
+                let op = UsernsOp::parse(s)?;
+                if !userns_inside.contains(&op) {
+                    userns_inside.push(op);
+                }
+            }
+            if userns_inside.len() > USERNS_INSIDE_MAX {
+                return Err(format!(
+                    "cut.userns_inside: more than {USERNS_INSIDE_MAX} operations"
+                ));
+            }
             Some(Cut {
                 socket_families,
                 userns: c.userns,
+                userns_inside,
                 module_autoload: c.module_autoload,
                 risky_modules: c.risky_modules,
                 blocked_modules: c.blocked_modules,
@@ -218,6 +315,7 @@ pub fn load_policy(path: &Path) -> Result<Policy, String> {
 struct AllowEntry {
     hook: String,
     family: Option<u32>,
+    protocol: Option<i32>,
     module: Option<String>,
     exe: Option<PathBuf>,
     unit: Option<String>,
@@ -260,6 +358,7 @@ fn allow_specs(entries: Vec<AllowEntry>) -> Result<Vec<AllowSpec>, String> {
             let spec = AllowSpec {
                 hook,
                 family: e.family,
+                protocol: e.protocol,
                 module: e.module,
                 exe: e.exe,
                 service,
@@ -306,10 +405,13 @@ pub fn render_cut(cut: &Cut) -> String {
             l.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
         ),
     };
+    let inside: Vec<String> = cut.userns_inside.iter().map(UsernsOp::name).collect();
     format!(
-        "[cut]\nsocket_families = {families}\nuserns = {}\nmodule_autoload = {}\n\
-         risky_modules = [{}]\nblocked_modules = [{}]\nmodule_integrity = {}\nexecutor = {}\n",
+        "[cut]\nsocket_families = {families}\nuserns = {}\nuserns_inside = [{}]\n\
+         module_autoload = {}\nrisky_modules = [{}]\nblocked_modules = [{}]\n\
+         module_integrity = {}\nexecutor = {}\n",
         cut.userns,
+        list(&inside),
         cut.module_autoload,
         list(&cut.risky_modules),
         list(&cut.blocked_modules),
@@ -334,6 +436,9 @@ pub fn render_spec(spec: &AllowSpec) -> Option<String> {
     s += &format!("hook = {}\n", toml_str(spec.hook.name()));
     if let Some(f) = spec.family {
         s += &format!("family = {f}\n");
+    }
+    if let Some(p) = spec.protocol {
+        s += &format!("protocol = {p}\n");
     }
     if let Some(m) = &spec.module {
         s += &format!("module = {}\n", toml_str(m));
@@ -451,9 +556,68 @@ mod tests {
             "[cut]\nrisky_modules = [\"\"]\n",
             "[cut]\nuserns = true\nuser_ns = true\n",
             "[[kernel]]\nfunction = \"\"\n",
+            "[cut]\nuserns_inside = [\"netlink-nope\"]\n",
+            "[cut]\nuserns_inside = [\"64/1\"]\n",
+            "[cut]\nuserns_inside = [\"16\"]\n",
+            "[cut]\nuserns_inside = [\"16/x\"]\n",
+            "[[allow]]\nhook = \"userns_create\"\nprotocol = 12\neuid = 0\n",
         ] {
             assert!(parse_policy(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parses_operations_cut_inside_user_namespaces() {
+        let cut = parse_policy(
+            "[cut]\nuserns = false\n\
+             userns_inside = [\"netlink-netfilter\", \"16/0\", \"17/*\", \"16/12\"]\n",
+        )
+        .unwrap()
+        .cut
+        .unwrap();
+        assert!(!cut.userns);
+        assert_eq!(
+            cut.userns_inside,
+            vec![
+                UsernsOp::NETFILTER,
+                UsernsOp {
+                    family: 16,
+                    protocol: Some(0)
+                },
+                UsernsOp {
+                    family: 17,
+                    protocol: None
+                },
+            ],
+            "duplicates merged, names and numbers agree"
+        );
+        let names: Vec<String> = cut.userns_inside.iter().map(UsernsOp::name).collect();
+        assert_eq!(names, ["netlink-netfilter", "netlink-route", "17/*"]);
+        assert_eq!(
+            UsernsOp::NETFILTER.describe(),
+            "AF_NETLINK/NETLINK_NETFILTER (16/12)"
+        );
+        assert_eq!(default_userns_inside(), vec![UsernsOp::NETFILTER]);
+        assert!(
+            parse_policy("[cut]\n")
+                .unwrap()
+                .cut
+                .unwrap()
+                .userns_inside
+                .is_empty(),
+            "nothing is cut inside user namespaces unless the policy says so"
+        );
+    }
+
+    #[test]
+    fn socket_rules_may_name_a_protocol() {
+        let specs = parse(
+            "[[allow]]\nhook = \"socket_create\"\nfamily = 16\nprotocol = 12\n\
+             exe = \"/usr/bin/netavark\"\neuid = 1000\n",
+        )
+        .unwrap();
+        assert_eq!(specs[0].protocol, Some(12));
+        assert_eq!(parse(&render_spec(&specs[0]).unwrap()).unwrap(), specs);
     }
 
     #[test]
@@ -461,6 +625,13 @@ mod tests {
         let cut = Cut {
             socket_families: Families::List(vec![38, 19]),
             userns: true,
+            userns_inside: vec![
+                UsernsOp::NETFILTER,
+                UsernsOp {
+                    family: 17,
+                    protocol: None,
+                },
+            ],
             module_autoload: true,
             risky_modules: vec!["net-pf-38".into(), "crypto-*".into()],
             blocked_modules: vec!["algif_aead".into()],
@@ -482,6 +653,7 @@ mod tests {
             AllowSpec {
                 hook: Hook::SocketCreate,
                 family: Some(38),
+                protocol: None,
                 module: None,
                 exe: Some("/opt/we\"ird\\path".into()),
                 service: Some(Service::Unit("iwd.service".into())),
@@ -490,6 +662,7 @@ mod tests {
             AllowSpec {
                 hook: Hook::KernelModuleRequest,
                 family: None,
+                protocol: None,
                 module: Some("net-pf-38".into()),
                 exe: None,
                 service: Some(Service::Cgroup("/sys/fs/cgroup/a b".into())),
