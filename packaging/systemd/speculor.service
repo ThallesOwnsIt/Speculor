@@ -1,0 +1,32 @@
+# Speculor: denies what /etc/speculor/policy.toml cuts, unless an allow rule
+# matches. Stopping the service detaches everything; a crash, restart or
+# upgrade does not (systemd holds the programs meanwhile).
+# /etc/speculor/speculor.env starts it in --observe (reports, denies nothing);
+# empty SPECULOR_ARGS there to enforce.
+#
+#   systemctl reload speculor            reload the policy after editing it
+#   systemctl kill -s USR1 speculor      stop cutting user namespace creation
+#                                        at once (operations inside stay cut)
+#   systemctl kill -s USR2 speculor      cut creation again
+[Unit]
+Description=Speculor: cut the kernel attack surface a host does not use
+After=local-fs.target
+ConditionPathExists=/etc/speculor/policy.toml
+ConditionPathExists=/sys/kernel/btf/vmlinux
+
+[Service]
+# READY=1 once every hook is attached, proven and the policy applied.
+Type=notify
+NotifyAccess=main
+# The programs are handed to systemd: they stay attached across a crash,
+# restart or upgrade of the service (the new process attaches its own before
+# the old ones go) and detach when the service stops.
+FileDescriptorStoreMax=32
+EnvironmentFile=-/etc/speculor/speculor.env
+ExecStart=/usr/local/sbin/speculor enforce --policy /etc/speculor/policy.toml $SPECULOR_ARGS
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -156,6 +156,8 @@ fn candidates_file_enables_only_strong_rules() {
         unverified: vec![],
         dropped: 0,
         existing_userns: Some(vec![]),
+        boot_id: String::new(),
+        history: vec![],
     };
     let text = toml(&l, &session);
     let policy = crate::policy::parse_policy(&text).unwrap();
@@ -214,16 +216,28 @@ fn session(tiers: Vec<(Hook, Tier)>) -> Session {
         unverified: vec![],
         dropped: 0,
         existing_userns: Some(vec![]),
+        boot_id: String::new(),
+        history: vec![],
     }
 }
 
-const ALL_TIERS: [(Hook, Tier); 5] = [
+const ALL_TIERS: [(Hook, Tier); 7] = [
     (Hook::SocketCreate, Tier::T1b),
     (Hook::UsernsCreate, Tier::T1b),
     (Hook::KernelModuleRequest, Tier::T1b),
     (Hook::KernelReadFile, Tier::T1b),
     (Hook::BprmCheck, Tier::T1b),
+    (Hook::SocketSetsockopt, Tier::T1b),
+    (Hook::FsContextParseParam, Tier::T1b),
 ];
+
+/// The default inside cuts plus overlay, as learning writes them where no
+/// overlay was mounted inside a user namespace (D21).
+fn defaults_and_overlay() -> Vec<crate::policy::UsernsOp> {
+    let mut v = crate::policy::default_userns_inside();
+    v.push(crate::policy::UsernsOp::overlay());
+    v
+}
 
 #[test]
 fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
@@ -232,7 +246,7 @@ fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
     let s = session(ALL_TIERS.to_vec());
     let cut = render::learned_cut(&quiet, &s);
     assert!(cut.userns, "nothing created one: creation is cut");
-    assert_eq!(cut.userns_inside, crate::policy::default_userns_inside());
+    assert_eq!(cut.userns_inside, defaults_and_overlay());
     let text = toml(&quiet, &s);
     assert!(
         text.contains("userns = true") && text.contains("sudo kill -USR1"),
@@ -259,7 +273,7 @@ fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
     assert!(!cut.userns, "something created one: creation stays open");
     assert_eq!(
         cut.userns_inside,
-        crate::policy::default_userns_inside(),
+        defaults_and_overlay(),
         "and the operations inside stay cut"
     );
     let text = toml(&busy, &s);
@@ -282,11 +296,10 @@ fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
         !render::learned_cut(&quiet, &no_userns_hook).userns,
         "creation cannot be cut where its hook does not run (5.15)"
     );
-    assert!(
-        !render::learned_cut(&quiet, &no_userns_hook)
-            .userns_inside
-            .is_empty(),
-        "the operations inside still can: they use socket_create"
+    assert_eq!(
+        render::learned_cut(&quiet, &no_userns_hook).userns_inside,
+        vec![crate::policy::UsernsOp::NETFILTER],
+        "the netfilter socket can still be cut (socket_create); x_tables needs its own hook"
     );
 }
 
@@ -392,6 +405,118 @@ fn programs_enforce_would_break_are_announced_loudly() {
     assert!(
         !quiet.contains("WILL BREAK"),
         "no warning without such programs"
+    );
+}
+
+#[test]
+fn x_tables_configuration_is_one_operation_with_one_rule() {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    let Some(mut e) = event(Hook::SocketSetsockopt, &env, GONE, 1000, NO_CGROUP) else {
+        return;
+    };
+    e.family = 2;
+    e.sock_type = 0;
+    e.protocol = 64;
+    e.reason = speculor_bpf::guard::REASON_USERNS;
+    let op = Operation::of(&e);
+    assert!(op.in_userns && op.family.is_none() && op.protocol.is_none() && op.module.is_none());
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    e.sock_type = 41; // IP6T_SO_SET_REPLACE: the same operation
+    l.record(&e, UNIX_EPOCH);
+    assert_eq!(l.observations().len(), 1);
+    let c = l.candidates();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].spec.hook, Hook::SocketSetsockopt);
+    assert!(c[0].spec.validate().is_ok(), "{:?}", c[0].spec);
+    assert!(Operation::of_spec(&c[0].spec).in_userns);
+}
+
+fn mount_event(fs: &str, hostfs: bool) -> Option<GuardEvent> {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    let mut e = event(Hook::FsContextParseParam, &env, GONE, 1000, NO_CGROUP)?;
+    e.module = fs.into();
+    e.reason = speculor_bpf::guard::REASON_USERNS
+        | if hostfs {
+            speculor_bpf::guard::REASON_HOSTFS
+        } else {
+            0
+        };
+    e.exe_path = Some(env);
+    Some(e)
+}
+
+#[test]
+fn overlay_is_cut_only_where_nobody_mounted_one_in_a_user_namespace() {
+    let s = session(ALL_TIERS.to_vec());
+    let Some(e) = mount_event("overlay", false) else {
+        return;
+    };
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    assert!(l.overlay_in_userns_seen());
+    let cut = render::learned_cut(&l, &s);
+    assert!(
+        !cut.userns_inside
+            .contains(&crate::policy::UsernsOp::overlay())
+    );
+    assert!(
+        cut.userns_inside
+            .contains(&crate::policy::UsernsOp::cgroup_v1())
+    );
+    let c = l.candidates();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].spec.hook, Hook::FsContextParseParam);
+    assert_eq!(c[0].spec.module.as_deref(), Some("overlay"));
+    let text = toml(&l, &s);
+    assert!(text.contains("fs-overlay left out"), "{text}");
+    assert!(
+        text.contains("# fs = \"overlay\""),
+        "the rule names the filesystem\n{text}"
+    );
+}
+
+#[test]
+fn host_only_mounts_are_reported_never_allowed() {
+    let s = session(ALL_TIERS.to_vec());
+    let Some(e) = mount_event("ext4", true) else {
+        return;
+    };
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    assert!(
+        l.candidates().is_empty(),
+        "no rule can make that mount succeed"
+    );
+    let text = toml(&l, &s);
+    assert!(
+        text.contains("SUSPICIOUS") && text.contains("configured ext4"),
+        "{text}"
+    );
+}
+
+#[test]
+fn repeats_counted_in_the_kernel_add_to_their_observation() {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    let Some(e) = event(Hook::SocketCreate, &env, GONE, 1000, NO_CGROUP) else {
+        return;
+    };
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    let k = e.agg_key().expect("socket_create aggregates");
+    let later = UNIX_EPOCH + Duration::from_secs(30);
+    l.add_repeats(&[(k, 41)], later);
+    let o = l.observations();
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[0].count, 42, "the reported one and the 41 counted");
+    assert_eq!(o[0].last_seen, later);
+    assert_eq!(l.events, 42);
+    let mut other = e.clone();
+    other.euid = 2000;
+    l.add_repeats(&[(other.agg_key().unwrap(), 5)], later);
+    assert_eq!(
+        l.events, 42,
+        "repeats of an unknown first report are not invented"
     );
 }
 

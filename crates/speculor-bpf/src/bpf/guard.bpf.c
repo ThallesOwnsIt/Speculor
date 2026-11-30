@@ -18,6 +18,12 @@
  *                          shield blocks (ADR 0005, load stage)
  *   bprm_check_security    execs started by the kernel's usermode helper:
  *                          only trusted files (ADR 0005, executor stage)
+ *   socket_setsockopt      x_tables configuration (iptables, ip6tables,
+ *                          arptables, ebtables) on a socket of a network
+ *                          namespace owned by a user namespace (ADR 0006)
+ *   fs_context_parse_param mount parameters, both mount APIs, for a mount
+ *                          set up from a user namespace: filesystems only
+ *                          the host can mount, and named types (ADR 0006)
  *
  * Decision: a rule (per family, for user namespaces, per module name) says
  * NONE, AUDIT or DENY. A matching allow rule (ADR 0004: executable, service
@@ -55,6 +61,11 @@
 #define PF_WQ_WORKER 0x00000020
 #define PF_KTHREAD 0x00200000
 #define CAP_SYS_MODULE 16
+#define SOL_IP 0
+#define SOL_IPV6 41
+/* include/linux/fs.h: the filesystem can be mounted by root in a user
+ * namespace. */
+#define FS_USERNS_MOUNT 8
 #define BTRFS_SUPER_MAGIC 0x9123683E
 #define EXT4_SUPER_MAGIC 0xEF53
 
@@ -75,6 +86,8 @@ enum guard_hook {
 	GH_KERNEL_MODULE_REQUEST = 3,
 	GH_KERNEL_READ_FILE = 4,
 	GH_BPRM_CHECK = 5,
+	GH_SOCKET_SETSOCKOPT = 6,
+	GH_FS_PARAM = 7,
 };
 
 /* Origin classes of the request matrix (ADR 0005), in events. */
@@ -95,9 +108,12 @@ enum guard_reason {
 	GR_UNTRUSTED = 2,
 	/* kernel_read_file: an active shield blocks this module. */
 	GR_BLOCKED = 4,
-	/* socket_create: cut only because the caller is inside a user
-	 * namespace (userns_inside, ADR 0006). */
+	/* socket_create, socket_setsockopt: cut only inside a network namespace
+	 * owned by a user namespace (userns_inside, ADR 0006). */
 	GR_USERNS = 8,
+	/* fs_context_parse_param: a filesystem only the host can mount (no
+	 * FS_USERNS_MOUNT), so the mount could never succeed from here. */
+	GR_HOSTFS = 16,
 };
 
 enum guard_event_kind {
@@ -279,6 +295,15 @@ struct {
  */
 #define USERNS_ANY_PROTOCOL (-1)
 
+/* Families with at least one entry in userns_inside: the common case (none)
+ * costs one array lookup per socket. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAX_FAMILY);
+	__type(key, __u32);
+	__type(value, __u8);
+} userns_families SEC(".maps");
+
 struct userns_op {
 	__u32 family;
 	__s32 protocol;
@@ -290,6 +315,47 @@ struct {
 	__type(key, struct userns_op);
 	__type(value, __u8);
 } userns_inside SEC(".maps");
+
+/*
+ * Socket options cut the same way (ADR 0006), by level and option name:
+ * the legacy netfilter configuration (x_tables), the setsockopt twin of
+ * NETLINK_NETFILTER. Layout mirrored by src/guard.rs.
+ */
+struct sockopt_key {
+	__s32 level;
+	__s32 optname;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32);
+	__type(key, struct sockopt_key);
+	__type(value, __u8);
+} userns_sockopt SEC(".maps");
+
+/*
+ * Mounts set up from a user namespace (ADR 0006): filesystem types cut by
+ * name, and in fs_cfg the action for every filesystem only the host can
+ * mount. Layouts mirrored by src/guard.rs.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32);
+	__type(key, char[MODULE_NAME_LEN]);
+	__type(value, __u8);
+} userns_fs SEC(".maps");
+
+struct fs_cfg {
+	__u8 host_only;
+	__u8 reserved[7];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct fs_cfg);
+} fs_cfg SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -427,6 +493,55 @@ struct {
 	__type(value, __u64);
 } guard_dropped SEC(".maps");
 
+/*
+ * Aggregation (ADR 0005, gap 3): while enabled, a decision that agrees in
+ * operation, identity and verdict with one already reported since the
+ * agent last drained the map is only counted, not reported again (no event,
+ * no path walk). The agent drains the map periodically, reporting the
+ * counts and letting the next occurrence be reported in full. Verdicts never
+ * depend on it. socket_create, userns_create, socket_setsockopt and
+ * fs_context_parse_param use it; module requests, module loads and
+ * usermode-helper execs are rare and always reported. Layouts mirrored by
+ * src/guard.rs (AggKey).
+ */
+struct agg_key {
+	__u8 hook;
+	__u8 action;
+	__u8 allowed;
+	__u8 reason;
+	__u32 euid;
+	__s32 family;
+	__s32 type;
+	__s32 protocol;
+	__u32 exe_stat_dev;
+	__u64 exe_ino;
+	__u32 exe_gen;
+	__u32 reserved;
+	__u64 cgroup_id;
+	char name[MODULE_NAME_LEN];
+};
+
+_Static_assert(sizeof(struct agg_key) == 104, "struct agg_key layout changed");
+
+struct agg_val {
+	__u64 count;
+	__u64 last_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct agg_key);
+	__type(value, struct agg_val);
+} agg SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u8);
+} agg_on SEC(".maps");
+
 struct caller {
 	__u32 tgid;
 	__u32 ptgid;
@@ -479,6 +594,19 @@ static __always_inline int caller_is(const struct caller *c, __u32 tgid)
 static __always_inline int in_scope(const struct caller *c)
 {
 	return !c->target_tgid || caller_is(c, c->target_tgid);
+}
+
+/*
+ * Whether the canary is armed: only during a self-test. The hot hooks check
+ * this (one array lookup) before loading the caller, which they otherwise
+ * need only once a rule matched.
+ */
+static __always_inline int canary_armed(void)
+{
+	__u32 zero = 0;
+	struct guard_scope *scope = bpf_map_lookup_elem(&guard_scope, &zero);
+
+	return scope && scope->canary_tgid;
 }
 
 /*
@@ -571,7 +699,7 @@ static __always_inline int allowlisted(__u8 hook, __u32 family, int protocol,
 		key.has_protocol = 0;
 		key.protocol = 0;
 	}
-	if (hook == GH_KERNEL_MODULE_REQUEST) {
+	if (hook == GH_KERNEL_MODULE_REQUEST || hook == GH_FS_PARAM) {
 		__builtin_memcpy(key.module, module->c, MODULE_NAME_LEN);
 		if (set_allows(&key, id))
 			return 1;
@@ -751,6 +879,48 @@ static __always_inline void event_lost(void)
 		__sync_fetch_and_add(lost, 1);
 }
 
+/*
+ * 1 if an equal decision was already reported since the last drain (it is
+ * counted), 0 if this one must be reported (it is now recorded). Off
+ * unless the agent enabled aggregation.
+ */
+static __always_inline int already_reported(__u8 hook, __u8 action, __u8 allowed, __u8 reason,
+					    const struct identity *id, int family, int type,
+					    int protocol, const union module_name *name)
+{
+	struct agg_val fresh = {};
+	struct agg_key k = {};
+	struct agg_val *v;
+	__u32 zero = 0;
+	__u8 *on = bpf_map_lookup_elem(&agg_on, &zero);
+
+	if (!on || !*on)
+		return 0;
+	k.hook = hook;
+	k.action = action;
+	k.allowed = allowed;
+	k.reason = reason;
+	k.euid = id->euid;
+	k.family = family;
+	k.type = type;
+	k.protocol = protocol;
+	k.exe_stat_dev = id->exe_stat_dev;
+	k.exe_ino = id->exe_ino;
+	k.exe_gen = id->exe_gen;
+	k.cgroup_id = id->cgroup_id;
+	if (name)
+		__builtin_memcpy(k.name, name->c, MODULE_NAME_LEN);
+	v = bpf_map_lookup_elem(&agg, &k);
+	if (v) {
+		__sync_fetch_and_add(&v->count, 1);
+		v->last_ns = bpf_ktime_get_ns();
+		return 1;
+	}
+	fresh.last_ns = bpf_ktime_get_ns();
+	bpf_map_update_elem(&agg, &k, &fresh, BPF_NOEXIST);
+	return 0;
+}
+
 /* Fills the common part of an event. */
 static __always_inline void event_fill(struct guard_event *e, const struct caller *c,
 				       const struct identity *id, __u8 kind, __u8 hook, __u8 tier,
@@ -833,26 +1003,38 @@ static __always_inline void socket_event(const struct caller *c, const struct id
 }
 
 /*
- * The rule for a socket a caller inside a user namespace asks for (ADR
- * 0006), or 0. The credentials are the ones the kernel checks the
- * operation against: a socket created before entering the namespace
- * belongs to the old network namespace, where the caller holds nothing.
+ * The rule for a socket created in a network namespace owned by a user
+ * namespace other than the initial one (ADR 0006), or 0. That owner is
+ * what the kernel checks CAP_NET_ADMIN against, and the only way an
+ * unprivileged user holds it. A new socket belongs to the creator's network
+ * namespace; one owned by a child user namespace can only be entered from
+ * inside it, so every caller this matches lives in a user namespace, while
+ * a process in a user namespace that shares the host's network (a service
+ * with PrivateUsers=) is left alone: the kernel refuses it nf_tables.
  */
 static __always_inline __u8 *userns_inside_rule(int family, int protocol)
 {
-	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct task_struct *task;
 	struct userns_op op = {};
+	__u32 key = family;
+	__u8 *any = bpf_map_lookup_elem(&userns_families, &key);
 	__u8 *action;
 
-	if (BPF_CORE_READ(task, cred, user_ns, level) == 0)
+	if (!any || !*any)
 		return 0;
 	op.family = family;
 	op.protocol = protocol;
 	action = bpf_map_lookup_elem(&userns_inside, &op);
-	if (action)
-		return action;
-	op.protocol = USERNS_ANY_PROTOCOL;
-	return bpf_map_lookup_elem(&userns_inside, &op);
+	if (!action) {
+		op.protocol = USERNS_ANY_PROTOCOL;
+		action = bpf_map_lookup_elem(&userns_inside, &op);
+	}
+	if (!action)
+		return 0;
+	task = (struct task_struct *)bpf_get_current_task();
+	if (BPF_CORE_READ(task, nsproxy, net_ns, user_ns, level) == 0)
+		return 0;
+	return action;
 }
 
 static __always_inline int guard_socket(int family, int type, int protocol, int kern, __u8 tier)
@@ -868,10 +1050,13 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 	/* Sockets the kernel creates for itself are never filtered. */
 	if (kern)
 		return 0;
-	caller_load(&c);
-	if (caller_is(&c, c.canary_tgid)) {
-		identity_load(&id);
-		socket_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, family, type, protocol, 0);
+	if (canary_armed()) {
+		caller_load(&c);
+		if (caller_is(&c, c.canary_tgid)) {
+			identity_load(&id);
+			socket_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, family, type, protocol,
+				     0);
+		}
 	}
 
 	if (family < 0 || family >= MAX_FAMILY)
@@ -883,12 +1068,18 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 		action = userns_inside_rule(family, protocol);
 		reason = GR_USERNS;
 	}
-	if (!action || *action == GA_NONE || !in_scope(&c))
+	if (!action || *action == GA_NONE)
+		return 0;
+	caller_load(&c);
+	if (!in_scope(&c))
 		return 0;
 
 	identity_load(&id);
 	allowed = allowlisted(GH_SOCKET_CREATE, family, protocol, &none, &id);
-	socket_event(&c, &id, GE_DECISION, tier, *action, allowed, family, type, protocol, reason);
+	if (!already_reported(GH_SOCKET_CREATE, *action, allowed, reason, &id, family, type, protocol,
+			      0))
+		socket_event(&c, &id, GE_DECISION, tier, *action, allowed, family, type, protocol,
+			     reason);
 	return verdict(*action == GA_DENY && !allowed);
 }
 
@@ -908,6 +1099,181 @@ int BPF_PROG(t1b_socket_create, int family, int type, int protocol, int kern, in
 	if (ret)
 		return ret;
 	return guard_socket(family, type, protocol, kern, GT_T1B);
+}
+
+/* ---- socket_setsockopt -------------------------------------------------- */
+
+static __always_inline void sockopt_event(const struct caller *c, const struct identity *id, __u8 kind,
+					  __u8 tier, __u8 action, __u8 allowed, int family, int level,
+					  int optname, __u8 reason)
+{
+	struct guard_event *e =
+		event_start(c, id, kind, GH_SOCKET_SETSOCKOPT, tier, action, allowed);
+
+	if (!e)
+		return;
+	/* The socket's family; the option's level and name in type and
+	 * protocol. */
+	e->family = family;
+	e->type = level;
+	e->protocol = optname;
+	e->reason = reason;
+	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline int guard_setsockopt(struct socket *sock, int level, int optname, __u8 tier)
+{
+	struct sockopt_key key = {};
+	union module_name none = {};
+	struct identity id = {};
+	struct caller c = {};
+	struct sock *sk;
+	__u8 *action;
+	__u8 allowed;
+	int family;
+
+	/* Every setsockopt passes here; most are at other levels. */
+	if (level != SOL_IP && level != SOL_IPV6)
+		return 0;
+	sk = BPF_CORE_READ(sock, sk);
+	if (canary_armed()) {
+		caller_load(&c);
+		if (caller_is(&c, c.canary_tgid)) {
+			identity_load(&id);
+			family = BPF_CORE_READ(sk, __sk_common.skc_family);
+			sockopt_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, family, level, optname,
+				      0);
+		}
+	}
+	key.level = level;
+	key.optname = optname;
+	action = bpf_map_lookup_elem(&userns_sockopt, &key);
+	if (!action || *action == GA_NONE)
+		return 0;
+	caller_load(&c);
+	if (!in_scope(&c))
+		return 0;
+	family = BPF_CORE_READ(sk, __sk_common.skc_family);
+	/*
+	 * The socket's network namespace, not the caller's credentials: the
+	 * owner of a user namespace holds every capability in it from the
+	 * outside too, so a socket handed out of the namespace (SCM_RIGHTS)
+	 * could be configured from the initial one.
+	 */
+	if (BPF_CORE_READ(sk, __sk_common.skc_net.net, user_ns, level) == 0)
+		return 0;
+
+	identity_load(&id);
+	allowed = allowlisted(GH_SOCKET_SETSOCKOPT, 0, 0, &none, &id);
+	if (!already_reported(GH_SOCKET_SETSOCKOPT, *action, allowed, GR_USERNS, &id, family, level,
+			      optname, 0))
+		sockopt_event(&c, &id, GE_DECISION, tier, *action, allowed, family, level, optname,
+			      GR_USERNS);
+	return verdict(*action == GA_DENY && !allowed);
+}
+
+SEC("lsm/socket_setsockopt")
+int BPF_PROG(t1_socket_setsockopt, struct socket *sock, int level, int optname, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_setsockopt(sock, level, optname, GT_T1);
+}
+
+SEC("fmod_ret/security_socket_setsockopt")
+int BPF_PROG(t1b_socket_setsockopt, struct socket *sock, int level, int optname, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_setsockopt(sock, level, optname, GT_T1B);
+}
+
+/* ---- fs_context_parse_param --------------------------------------------- */
+
+static __always_inline void fs_event(const struct caller *c, const struct identity *id, __u8 kind,
+				     __u8 tier, __u8 action, __u8 allowed,
+				     const union module_name *type, __u8 reason)
+{
+	struct guard_event *e = event_start(c, id, kind, GH_FS_PARAM, tier, action, allowed);
+
+	if (!e)
+		return;
+	/* The filesystem type, in the module name field. */
+	__builtin_memcpy(e->name, type->c, MODULE_NAME_LEN);
+	e->reason = reason;
+	bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * Every mount parameter, from mount(2) or fsconfig(2), reaches this hook
+ * before the filesystem parses it. What counts is who created the mount
+ * context (fc->cred, kept when the context is handed over a socket), not
+ * the caller, and not fc->user_ns: cgroup sets that to its cgroup
+ * namespace's owner, the initial one unless a new cgroup namespace was
+ * made, yet the parameters reach cgroup v1's parser all the same. The check
+ * that the filesystem may be mounted from a user namespace at all comes
+ * only later (FSCONFIG_CMD_CREATE), so the parameters of a filesystem only
+ * the host can mount are parsed for nothing but an attacker. Automounts the
+ * kernel sets up (submounts) are left alone. Allowing means returning 0:
+ * the BPF stub, or the security function, then returns -ENOPARAM and the
+ * filesystem gets the parameter (0 from the hook would mean "taken by the
+ * LSM").
+ */
+static __always_inline int guard_fs_param(struct fs_context *fc, __u8 tier)
+{
+	struct file_system_type *type = BPF_CORE_READ(fc, fs_type);
+	union module_name name = {};
+	struct identity id = {};
+	struct caller c = {};
+	struct fs_cfg *cfg;
+	__u8 *action = 0;
+	__u8 reason = GR_USERNS;
+	__u32 zero = 0;
+	__u8 allowed;
+
+	caller_load(&c);
+	bpf_probe_read_kernel_str(name.c, sizeof(name.c), BPF_CORE_READ(type, name));
+	if (caller_is(&c, c.canary_tgid)) {
+		identity_load(&id);
+		fs_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, &name, 0);
+	}
+	if (BPF_CORE_READ(fc, cred, user_ns, level) == 0 || !in_scope(&c))
+		return 0;
+	if (BPF_CORE_READ_BITFIELD_PROBED(fc, purpose) == FS_CONTEXT_FOR_SUBMOUNT)
+		return 0;
+	if (!(BPF_CORE_READ(type, fs_flags) & FS_USERNS_MOUNT)) {
+		cfg = bpf_map_lookup_elem(&fs_cfg, &zero);
+		if (cfg && cfg->host_only != GA_NONE) {
+			action = &cfg->host_only;
+			reason |= GR_HOSTFS;
+		}
+	}
+	if (!action)
+		action = bpf_map_lookup_elem(&userns_fs, name.c);
+	if (!action || *action == GA_NONE)
+		return 0;
+
+	identity_load(&id);
+	allowed = allowlisted(GH_FS_PARAM, 0, 0, &name, &id);
+	if (!already_reported(GH_FS_PARAM, *action, allowed, reason, &id, 0, 0, 0, &name))
+		fs_event(&c, &id, GE_DECISION, tier, *action, allowed, &name, reason);
+	return verdict(*action == GA_DENY && !allowed);
+}
+
+SEC("lsm/fs_context_parse_param")
+int BPF_PROG(t1_fs_param, struct fs_context *fc, struct fs_parameter *param, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_fs_param(fc, GT_T1);
+}
+
+SEC("fmod_ret/security_fs_context_parse_param")
+int BPF_PROG(t1b_fs_param, struct fs_context *fc, struct fs_parameter *param, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_fs_param(fc, GT_T1B);
 }
 
 /* ---- userns_create ------------------------------------------------------ */
@@ -943,7 +1309,8 @@ static __always_inline int guard_userns(__u8 tier)
 
 	identity_load(&id);
 	allowed = allowlisted(GH_USERNS_CREATE, 0, 0, &none, &id);
-	userns_event(&c, &id, GE_DECISION, tier, *action, allowed);
+	if (!already_reported(GH_USERNS_CREATE, *action, allowed, 0, &id, 0, 0, 0, 0))
+		userns_event(&c, &id, GE_DECISION, tier, *action, allowed);
 	return verdict(*action == GA_DENY && !allowed);
 }
 

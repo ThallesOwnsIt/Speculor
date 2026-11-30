@@ -65,18 +65,25 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
     let _ = writeln!(s, "# Review every rule before enabling it.");
     let _ = writeln!(s, "#");
     let _ = writeln!(s, "# host {} · kernel {}", session.host, session.kernel);
-    let _ = writeln!(
-        s,
-        "# observed {} to {} ({})",
-        names::utc(session.started),
-        names::utc(session.ended),
-        names::span(
-            session
-                .ended
-                .duration_since(session.started)
-                .unwrap_or_default()
-        )
-    );
+    if session.sessions() > 1 {
+        let _ = writeln!(
+            s,
+            "# observed in {} sessions over {} boots: {} in all, {} to {}",
+            session.sessions(),
+            session.boots(),
+            names::span(session.observed()),
+            names::utc(session.first_started()),
+            names::utc(session.ended)
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "# observed {} to {} ({})",
+            names::utc(session.started),
+            names::utc(session.ended),
+            names::span(session.observed())
+        );
+    }
     let tiers: Vec<String> = session
         .tiers
         .iter()
@@ -105,7 +112,7 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
         s,
         "# audited: socket families except unix, inet, inet6 and netlink; user\n\
          # namespaces; inside them, {}; module autoload requests",
-        default_userns_inside()
+        super::audited_inside()
             .iter()
             .map(UsernsOp::describe)
             .collect::<Vec<_>>()
@@ -242,10 +249,15 @@ pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
         userns: has(Hook::UsernsCreate)
             && !learner.userns_creation_seen()
             && session.existing_userns.as_ref().is_some_and(Vec::is_empty),
-        userns_inside: if has(Hook::SocketCreate) {
-            default_userns_inside()
-        } else {
-            Vec::new()
+        userns_inside: {
+            let mut v: Vec<UsernsOp> = default_userns_inside()
+                .into_iter()
+                .filter(|op| has(op.hook()))
+                .collect();
+            if has(Hook::FsContextParseParam) && !learner.overlay_in_userns_seen() {
+                v.push(UsernsOp::overlay());
+            }
+            v
         },
         module_autoload: has(Hook::KernelModuleRequest),
         risky_modules: Vec::new(),
@@ -260,7 +272,9 @@ pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
 fn broken_inside(candidates: &[Candidate], creation_cut: bool) -> Vec<&Candidate> {
     candidates
         .iter()
-        .filter(|c| c.spec.protocol.is_some() && c.disabled_because(creation_cut).is_some())
+        .filter(|c| {
+            Operation::of_spec(&c.spec).in_userns && c.disabled_because(creation_cut).is_some()
+        })
         .collect()
 }
 
@@ -383,30 +397,50 @@ fn cut_section(
         s += &comment(&broken_warning(broken, users));
         s += "#\n";
     }
-    let span = names::span(
-        session
-            .ended
-            .duration_since(session.started)
-            .unwrap_or_default(),
-    );
+    let span = names::span(session.observed());
     let userns_hook = session.tiers.iter().any(|(h, _)| *h == Hook::UsernsCreate);
     if cut.userns {
-        let lines: Vec<String> = [
+        let mut lines: Vec<String> = vec![
             BANNER.to_string(),
             "!!! WARNING: CREATING USER NAMESPACES WILL BE DENIED (userns = true) !!!".into(),
             BANNER.to_string(),
-            format!("Nothing created a user namespace during this session ({span}), and no"),
-            "process lived in one at its start or its end. Programs that create one only".into(),
-            "at boot, during upgrades or from periodic jobs were not seen. Before".into(),
-            "enforcing, learn across a reboot and an upgrade, or rehearse with".into(),
-            "`speculor enforce --observe` for some days.".into(),
-            "If something breaks while enforcing, its denial names the program. Then:".into(),
-            "  - stop cutting creation at once: sudo kill -USR1 <pid of speculor enforce>".into(),
-            "    (the operations in userns_inside stay cut);".into(),
-            "  - or allow that program below and reload: sudo kill -HUP <pid>.".into(),
-            BANNER.to_string(),
-        ]
-        .into();
+            format!(
+                "Nothing created a user namespace while learning ({span}, {} session(s), {} boot(s)),",
+                session.sessions(),
+                session.boots()
+            ),
+            "and no process lived in one at the start or end of a session.".into(),
+        ];
+        if session.boots() > 1 {
+            lines.push(
+                "Programs that use one only during upgrades or from rare periodic jobs may".into(),
+            );
+            lines.push(
+                "still be missing. Before enforcing, rehearse with `speculor enforce --observe`."
+                    .into(),
+            );
+        } else {
+            lines.push(
+                "Programs that create one only at boot, during upgrades or from periodic".into(),
+            );
+            lines.push(
+                "jobs were not seen. Before enforcing, learn across a reboot and an upgrade".into(),
+            );
+            lines.push(
+                "(the speculor-learn service), or rehearse with `speculor enforce --observe`."
+                    .into(),
+            );
+        }
+        lines.extend(
+            [
+                "If something breaks while enforcing, its denial names the program. Then:",
+                "  - stop cutting creation at once: sudo kill -USR1 <pid of speculor enforce>",
+                "    (the operations in userns_inside stay cut);",
+                "  - or allow that program below and reload: sudo kill -HUP <pid>.",
+                BANNER,
+            ]
+            .map(String::from),
+        );
         s += &comment(&lines);
     } else if !userns_hook {
         s += "# userns_create does not work on this kernel, so creating user namespaces\n\
@@ -418,6 +452,29 @@ fn cut_section(
         s += "# userns = false: user namespaces are in use on this host, so creating them\n\
               # stays open; userns_inside cuts operations inside them instead (P9).\n";
         s += &comment(&userns_users(learner, session, users));
+    }
+    if session
+        .tiers
+        .iter()
+        .any(|(h, _)| *h == Hook::FsContextParseParam)
+    {
+        if cut.userns_inside.contains(&UsernsOp::overlay()) {
+            s += "#\n# fs-overlay: nothing mounted an overlay inside a user namespace while learning,\n\
+                  # so it is cut there (D21). Rootless containers (podman, docker) mount one:\n\
+                  # if this host gets them, allow their program or remove \"fs-overlay\".\n";
+        } else {
+            s += "#\n# fs-overlay left out: an overlay was mounted inside a user namespace while\n\
+                  # learning (rootless containers); see the fs_context_parse_param rules below.\n";
+        }
+        let host_only = learner.host_only_mounts();
+        if !host_only.is_empty() {
+            s += "#\n# SUSPICIOUS: from inside a user namespace, these set up a mount of a filesystem\n\
+                  # only the host can mount. It could never succeed there, so no rule is proposed:\n\
+                  # a misbehaving tool, or an attempt to reach the filesystem's parser.\n";
+            for (what, n) in host_only.iter().take(8) {
+                s += &format!("#   {what}: {n}x\n");
+            }
+        }
     }
     if !cut.userns_inside.is_empty() {
         s += "#\n# userns_inside: cut for callers inside a user namespace, whatever created it.\n\
@@ -433,12 +490,16 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
     let users = names::users();
     let candidates = learner.candidates();
     let mut s = String::new();
-    let span = names::span(
-        session
-            .ended
-            .duration_since(session.started)
-            .unwrap_or_default(),
-    );
+    let span = if session.sessions() > 1 {
+        format!(
+            "{} over {} sessions and {} boots",
+            names::span(session.observed()),
+            session.sessions(),
+            session.boots()
+        )
+    } else {
+        names::span(session.observed())
+    };
     let cut = learned_cut(learner, session);
     let disabled = candidates
         .iter()

@@ -41,13 +41,18 @@ enum Command {
     /// (rare socket families, user namespaces, module autoload) and propose
     /// allow rules. Audits only; never denies. Needs root.
     Learn {
-        /// How long to watch, in seconds. Ctrl-C stops early and still
-        /// writes the result.
+        /// How long to watch, in seconds; 0 watches until stopped. Ctrl-C
+        /// or SIGTERM stops early and still writes the result.
         #[arg(long, default_value_t = 600)]
         duration: u64,
         /// Where to write the candidate rules (TOML, owner-only).
         #[arg(long, default_value = "speculor-learned.toml")]
         out: PathBuf,
+        /// Continue the learning recorded in this file and record this
+        /// session in it, so learning spans restarts and reboots (the
+        /// speculor-learn service uses it).
+        #[arg(long)]
+        state: Option<PathBuf>,
     },
     /// Apply a policy in the foreground: deny what its [cut] lists unless an
     /// allow rule matches. Needs root. Ctrl-C, SIGTERM or any exit detaches
@@ -110,11 +115,26 @@ fn main() -> ExitCode {
             };
             write_stdout(&output)
         }
-        Command::Learn { duration, out } => {
+        Command::Learn {
+            duration,
+            out,
+            state,
+        } => {
+            let duration = (duration > 0).then(|| Duration::from_secs(duration));
             eprintln!(
-                "speculor: learning for {}; audit only, nothing is denied (Ctrl-C to stop early)",
-                learn::names::span(Duration::from_secs(duration))
+                "speculor: learning {}; audit only, nothing is denied (Ctrl-C to stop{})",
+                duration.map_or_else(
+                    || "until stopped".to_string(),
+                    |d| format!("for {}", learn::names::span(d))
+                ),
+                if duration.is_some() { " early" } else { "" }
             );
+            if let Some(s) = &state {
+                eprintln!(
+                    "speculor: continuing the learning recorded in {}",
+                    s.display()
+                );
+            }
             let started = |plan: &[(Hook, Tier)]| {
                 let hooks: Vec<String> = plan
                     .iter()
@@ -122,7 +142,7 @@ fn main() -> ExitCode {
                     .collect();
                 eprintln!("speculor: auditing now ({})", hooks.join(", "));
             };
-            match learn::run(Duration::from_secs(duration), &out, started) {
+            match learn::run(duration, &out, state.as_deref(), started) {
                 Ok((learner, session)) => write_stdout(&learn::text(&learner, &session, &out)),
                 Err(e) => {
                     eprintln!("speculor: {e}");
@@ -142,8 +162,18 @@ fn main() -> ExitCode {
             let mut out = std::io::stdout();
             match enforce::run(&policy, opts, &mut out) {
                 Ok(s) => write_stdout(&format!(
-                    "speculor: detached. {} denied, {} allowed by rule, {} audited, {} lost, {} resolutions\n",
-                    s.denied, s.allowed_by_rule, s.audited, s.dropped, s.resolutions
+                    "speculor: {} {} denied, {} allowed by rule, {} audited, {} lost, {} resolutions\n",
+                    if s.held_by_systemd {
+                        "exiting; systemd holds the programs until it starts speculor again or \
+                         stops it."
+                    } else {
+                        "detached."
+                    },
+                    s.denied,
+                    s.allowed_by_rule,
+                    s.audited,
+                    s.dropped,
+                    s.resolutions
                 )),
                 Err(e) => {
                     eprintln!("speculor: {e}");

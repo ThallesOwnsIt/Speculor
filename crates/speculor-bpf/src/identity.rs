@@ -224,6 +224,34 @@ pub fn unit_cgroup(unit: &str) -> io::Result<PathBuf> {
     Ok(Path::new(CGROUP_ROOT).join(cg.trim_start_matches('/')))
 }
 
+/// The cgroup directory of the slice a unit runs in (`/sys/fs/cgroup/system.slice`),
+/// known even while the unit is not running: its cgroup will be created
+/// there when it starts, which is the moment to resolve rules naming it.
+pub fn unit_slice_cgroup(unit: &str) -> io::Result<PathBuf> {
+    unit_cgroup(unit).map_or_else(
+        |_| {
+            let out = std::process::Command::new("systemctl")
+                .args(["show", "--property=Slice", "--value", "--", unit])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("systemctl: {e}")))?;
+            let slice = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() || !slice.ends_with(".slice") {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no slice for {unit}"),
+                ));
+            }
+            unit_cgroup(&slice)
+        },
+        |dir| {
+            dir.parent().map(Path::to_path_buf).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("no slice for {unit}"))
+            })
+        },
+    )
+}
+
 /// cgroup id of a running system unit (`iwd.service`). The id changes when
 /// the unit restarts, so callers must re-resolve (see `allowlist`).
 pub fn unit_cgroup_id(unit: &str) -> io::Result<u64> {

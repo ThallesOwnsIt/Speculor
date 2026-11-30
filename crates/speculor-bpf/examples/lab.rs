@@ -229,6 +229,14 @@ fn run_forced(hook: Hook, tier: Tier, btf: Option<&libbpf_rs::btf::Btf<'_>>) -> 
             "executor: untrusted usermode-helper exec refused",
             "changes kernel.modprobe, so only scripts/vm-matrix.sh runs it",
         ),
+        Hook::SocketSetsockopt => c.skip(
+            "x_tables options refused in a user namespace's network",
+            "needs a user and network namespace, so scripts/vm-userns.sh runs it",
+        ),
+        Hook::FsContextParseParam => c.skip(
+            "mount parameters refused for a user namespace's mount",
+            "needs a user and mount namespace, so scripts/vm-userns.sh runs it",
+        ),
     }
     match guard.dropped() {
         Ok(0) => {}

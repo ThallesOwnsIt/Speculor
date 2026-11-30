@@ -14,6 +14,7 @@
 
 pub mod names;
 mod render;
+mod state;
 pub mod stop;
 pub mod userns;
 
@@ -25,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use speculor_bpf::allowlist::{AllowSpec, Service};
 use speculor_bpf::guard::{
-    self, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, LoadPolicy, MAX_FAMILY,
-    REASON_BLOCKED, REASON_UNTRUSTED, REASON_USERNS, SelfTest, Tier,
+    self, Action, AggKey, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, LoadPolicy,
+    MAX_FAMILY, REASON_BLOCKED, REASON_HOSTFS, REASON_UNTRUSTED, REASON_USERNS, SelfTest, Tier,
 };
 use speculor_bpf::identity::{self, ExeKey, KeyError};
 use speculor_bpf::ksyms::Ksyms;
@@ -53,6 +54,25 @@ pub struct Operation {
 
 impl Operation {
     pub fn of(e: &GuardEvent) -> Self {
+        if e.hook == Hook::FsContextParseParam {
+            return Self {
+                hook: e.hook,
+                family: None,
+                protocol: None,
+                module: Some(e.module.clone()),
+                in_userns: true,
+            };
+        }
+        if e.hook == Hook::SocketSetsockopt {
+            // Every x_tables option is one operation: one rule covers them.
+            return Self {
+                hook: e.hook,
+                family: None,
+                protocol: None,
+                module: None,
+                in_userns: true,
+            };
+        }
         let in_userns = e.hook == Hook::SocketCreate && e.reason & REASON_USERNS != 0;
         Self {
             hook: e.hook,
@@ -67,14 +87,19 @@ impl Operation {
     }
 
     /// The operation an allow rule covers. Learning proposes a protocol
-    /// only for operations cut inside user namespaces.
+    /// only for sockets cut inside user namespaces; socket_setsockopt rules
+    /// are about user namespaces only.
     pub fn of_spec(spec: &AllowSpec) -> Self {
         Self {
             hook: spec.hook,
             family: spec.family,
             protocol: spec.protocol,
             module: spec.module.clone(),
-            in_userns: spec.protocol.is_some(),
+            in_userns: spec.protocol.is_some()
+                || matches!(
+                    spec.hook,
+                    Hook::SocketSetsockopt | Hook::FsContextParseParam
+                ),
         }
     }
 
@@ -90,6 +115,14 @@ impl Operation {
             (Hook::KernelModuleRequest, _, Some(m)) => format!("kernel_module_request {m}"),
             (Hook::KernelReadFile, _, Some(m)) => format!("module load {m}"),
             (Hook::BprmCheck, _, Some(f)) => format!("usermode-helper exec {f}"),
+            (Hook::FsContextParseParam, _, Some(t)) => format!(
+                "mount {} inside a user namespace",
+                crate::policy::fs_name(t)
+            ),
+            (Hook::SocketSetsockopt, _, _) => {
+                "socket_setsockopt x_tables configuration on a network owned by a user namespace"
+                    .into()
+            }
             (hook, _, _) => hook.name().to_string(),
         }
     }
@@ -108,6 +141,25 @@ struct RawWho {
     kthread: bool,
     cap_sys_module: bool,
     kfunc: u64,
+}
+
+#[cfg(test)]
+impl RawWho {
+    /// A user process's identity, for tests.
+    fn of_parts(cgroup_id: u64) -> Self {
+        Self {
+            exe_dev: 0,
+            exe_ino: 42,
+            exe_gen: 7,
+            exe_stat_dev: 0,
+            fs_magic: 0xEF53,
+            cgroup_id,
+            euid: 0,
+            kthread: false,
+            cap_sys_module: false,
+            kfunc: 0,
+        }
+    }
 }
 
 impl RawWho {
@@ -249,10 +301,14 @@ pub struct Observation {
 #[derive(Debug, Default)]
 pub struct Learner {
     obs: HashMap<(Operation, RawWho), Observation>,
+    /// Observations of earlier sessions (`learn --state`), already named.
+    prior: Vec<Observation>,
     cgroups: HashMap<u64, PathBuf>,
     cgroup_misses: HashSet<u64>,
     ksyms: Ksyms,
     pub events: u64,
+    /// The observation each aggregation key's first report went to.
+    by_agg: HashMap<AggKey, (Operation, RawWho)>,
 }
 
 impl Learner {
@@ -290,6 +346,9 @@ impl Learner {
             .flatten();
         let origin = OriginClass::of(e.origin.kthread, e.origin.cap_sys_module, function);
         let chain = call_chain(&e.stack, &self.ksyms);
+        if let Some(k) = e.agg_key() {
+            self.by_agg.insert(k, (Operation::of(e), RawWho::of(e)));
+        }
         let o = self
             .obs
             .entry((Operation::of(e), RawWho::of(e)))
@@ -337,6 +396,20 @@ impl Learner {
         }
     }
 
+    /// Adds repeats the kernel counted instead of reporting (aggregation) to
+    /// the observations their first reports went to.
+    pub fn add_repeats(&mut self, repeats: &[(AggKey, u64)], now: SystemTime) {
+        for (k, n) in repeats {
+            if let Some(key) = self.by_agg.get(k)
+                && let Some(o) = self.obs.get_mut(key)
+            {
+                o.count += n;
+                o.last_seen = now;
+                self.events += n;
+            }
+        }
+    }
+
     /// Last resort for executables whose process exited before its path was
     /// read: search the usual directories for their keys.
     pub fn finish(&mut self) {
@@ -376,15 +449,57 @@ impl Learner {
 
     /// Observations, by operation and then most frequent first.
     pub fn observations(&self) -> Vec<&Observation> {
-        let mut v: Vec<&Observation> = self.obs.values().collect();
+        let mut v: Vec<&Observation> = self.prior.iter().chain(self.obs.values()).collect();
         v.sort_by(|a, b| a.op.cmp(&b.op).then(b.count.cmp(&a.count)));
+        v
+    }
+
+    /// Whether an overlay was mounted inside a user namespace (rootless
+    /// containers): learning then leaves overlay open (D21).
+    pub fn overlay_in_userns_seen(&self) -> bool {
+        self.observations().iter().any(|o| {
+            o.op.hook == Hook::FsContextParseParam && o.op.module.as_deref() == Some("overlay")
+        })
+    }
+
+    /// Mounts of filesystems only the host can mount, set up from inside a
+    /// user namespace: they could never succeed, so no rule is proposed;
+    /// a misbehaving tool or an exploit attempt. `(what, count)`.
+    pub fn host_only_mounts(&self) -> Vec<(String, u64)> {
+        let users = names::users();
+        let mut v: Vec<(String, u64)> = self
+            .observations()
+            .into_iter()
+            .filter(|o| o.op.hook == Hook::FsContextParseParam && o.reason & REASON_HOSTFS != 0)
+            .map(|o| {
+                let prog = o.exe_path.as_ref().map_or_else(
+                    || format!("[{}]", o.comms.iter().next().map_or("?", String::as_str)),
+                    |p| p.display().to_string(),
+                );
+                let who = match users.get(&o.euid) {
+                    Some(n) => format!("uid {} {n}", o.euid),
+                    None => format!("uid {}", o.euid),
+                };
+                (
+                    format!(
+                        "{prog} ({who}) configured {}",
+                        o.op.module.as_deref().unwrap_or("?")
+                    ),
+                    o.count,
+                )
+            })
+            .collect();
+        v.sort();
         v
     }
 
     /// Whether anything created a user namespace during the session. P9
     /// (ADR 0006) cuts creation only where nothing did.
     pub fn userns_creation_seen(&self) -> bool {
-        self.obs.values().any(|o| o.op.hook == Hook::UsernsCreate)
+        self.prior
+            .iter()
+            .chain(self.obs.values())
+            .any(|o| o.op.hook == Hook::UsernsCreate)
     }
 
     /// Programs that created user namespaces, most frequent first:
@@ -393,8 +508,9 @@ impl Learner {
         let users = names::users();
         let mut by: HashMap<String, u64> = HashMap::new();
         for o in self
-            .obs
-            .values()
+            .prior
+            .iter()
+            .chain(self.obs.values())
             .filter(|o| o.op.hook == Hook::UsernsCreate)
         {
             let prog = o.exe_path.as_ref().map_or_else(
@@ -416,7 +532,11 @@ impl Learner {
     pub fn candidates(&self) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
         for o in self.observations().into_iter().filter(|o| {
-            matches!(o.origin, OriginClass::User { .. }) && o.op.hook.takes_allow_rules()
+            matches!(o.origin, OriginClass::User { .. })
+                && o.op.hook.takes_allow_rules()
+                // A filesystem only the host can mount: no rule could make
+                // that mount succeed from a user namespace.
+                && !(o.op.hook == Hook::FsContextParseParam && o.reason & REASON_HOSTFS != 0)
         }) {
             let (exe, exe_note) = exe_for(o);
             let (service, service_note) = service_for(o.cgroup_path.as_deref());
@@ -720,7 +840,7 @@ impl Candidate {
                  creation for that user through that program (ADR 0004).",
             );
         }
-        if self.spec.protocol.is_some() && self.strength == Strength::ExeUser {
+        if Operation::of_spec(&self.spec).in_userns && self.strength == Strength::ExeUser {
             // ADR 0006: the user this rule names can start the program and
             // inject code into it (LD_PRELOAD, ptrace), and would then reach
             // the operation the cut exists to keep from that same user.
@@ -751,6 +871,53 @@ pub struct Session {
     /// session (created before it, or still running). `None`: could not be
     /// checked, so they may exist.
     pub existing_userns: Option<Vec<userns::ExistingUserns>>,
+    /// This boot (`/proc/sys/kernel/random/boot_id`).
+    pub boot_id: String,
+    /// Earlier sessions merged into this one (`learn --state`).
+    pub history: Vec<state::SessionRecord>,
+}
+
+impl Session {
+    /// Sessions in the report, this one included.
+    pub fn sessions(&self) -> usize {
+        self.history.len() + 1
+    }
+
+    /// Distinct boots the sessions ran in.
+    pub fn boots(&self) -> usize {
+        let mut ids: Vec<&str> = self.history.iter().map(|h| h.boot_id.as_str()).collect();
+        ids.push(&self.boot_id);
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    }
+
+    /// Time actually observed, over every session.
+    pub fn observed(&self) -> Duration {
+        let earlier: u64 = self
+            .history
+            .iter()
+            .map(|h| h.ended.saturating_sub(h.started))
+            .sum();
+        Duration::from_secs(earlier) + self.ended.duration_since(self.started).unwrap_or_default()
+    }
+
+    /// When the first session started.
+    pub fn first_started(&self) -> SystemTime {
+        self.history
+            .iter()
+            .map(|h| std::time::UNIX_EPOCH + Duration::from_secs(h.started))
+            .min()
+            .map_or(self.started, |t| t.min(self.started))
+    }
+}
+
+/// What learning audits inside user namespaces: the defaults, and overlay,
+/// which the learned policy cuts only where nobody mounted one (D21).
+pub fn audited_inside() -> Vec<crate::policy::UsernsOp> {
+    let mut v = crate::policy::default_userns_inside();
+    v.push(crate::policy::UsernsOp::overlay());
+    v
 }
 
 /// Sets every operation a shield could cut to audit: the rare families, and
@@ -762,12 +929,20 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
                 .filter(|f| !EVERYDAY_FAMILIES.contains(f))
                 .try_for_each(|f| g.set_socket_family(f, Action::Audit))
                 .and_then(|()| {
-                    let inside: Vec<(u32, Option<i32>)> = crate::policy::default_userns_inside()
-                        .iter()
-                        .map(|op| (op.family, op.protocol))
-                        .collect();
-                    g.set_userns_inside(&inside, Action::Audit)
+                    g.set_userns_inside(
+                        &crate::policy::inside_sockets(&crate::policy::default_userns_inside()),
+                        Action::Audit,
+                    )
                 }),
+            Hook::SocketSetsockopt => g.set_userns_sockopt(
+                &crate::policy::inside_sockopts(&crate::policy::default_userns_inside()),
+                Action::Audit,
+            ),
+            Hook::FsContextParseParam => {
+                let audited = audited_inside();
+                let (host_only, types) = crate::policy::inside_fs(&audited);
+                g.set_userns_fs(host_only, &types, Action::Audit)
+            }
             Hook::UsernsCreate => g.set_userns(Action::Audit),
             Hook::KernelModuleRequest => g.set_module_default(Action::Audit),
             Hook::KernelReadFile | Hook::BprmCheck => g.set_load_policy(&LoadPolicy::AUDIT),
@@ -777,17 +952,25 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs a learning session for `duration` (or until Ctrl-C / SIGTERM) and
-/// writes candidates to `out`, also every minute along the way. `started`
-/// is called once auditing is in effect, with the hooks and tiers in use.
+/// Runs a learning session for `duration` (`None`: until Ctrl-C or
+/// SIGTERM) and writes candidates to `out`, also every minute along the
+/// way. With `state`, the session continues the earlier ones recorded
+/// there and records itself, so learning spans restarts and reboots.
+/// `started` is called once auditing is in effect, with the hooks and tiers
+/// in use.
 pub fn run(
-    duration: Duration,
+    duration: Option<Duration>,
     out: &Path,
+    state_path: Option<&Path>,
     started: impl FnOnce(&[(Hook, Tier)]),
 ) -> Result<(Learner, Session), String> {
     if !is_root() {
         return Err("learning needs root: it loads BPF programs".into());
     }
+    let earlier = match state_path {
+        Some(p) => state::load(p)?,
+        None => None,
+    };
     let selection = guard::select_tiers(&Hook::ALL);
     if selection.chosen.is_empty() {
         let why: Vec<String> = selection
@@ -809,6 +992,8 @@ pub fn run(
     }
     let _ = g.poll_events(Duration::ZERO);
     audit_everything(&g)?;
+    g.set_aggregation(true)
+        .map_err(|e| format!("cannot enable aggregation: {e}"))?;
     stop::install().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     started(&g.plan());
     // Containers and sandboxes started before the session create no user
@@ -816,6 +1001,11 @@ pub fn run(
     let userns_at_start = userns::scan(Path::new("/proc"));
 
     let mut session = Session {
+        boot_id: read_trimmed("/proc/sys/kernel/random/boot_id"),
+        history: earlier
+            .as_ref()
+            .map(|e| e.sessions.clone())
+            .unwrap_or_default(),
         host: read_trimmed("/proc/sys/kernel/hostname"),
         kernel: read_trimmed("/proc/sys/kernel/osrelease"),
         started: SystemTime::now(),
@@ -823,12 +1013,30 @@ pub fn run(
         tiers: g.plan(),
         unverified,
         dropped: 0,
-        existing_userns: userns_at_start.clone(),
+        existing_userns: state::combine_userns(
+            earlier.as_ref().map(|e| &e.existing_userns),
+            userns_at_start.clone(),
+        ),
     };
     let mut learner = Learner::new();
-    let deadline = Instant::now() + duration;
+    let (prior_dropped, prior_existing) = match earlier {
+        Some(e) => {
+            learner.prior = e.observations;
+            learner.events = e.events;
+            (e.dropped, Some(e.existing_userns))
+        }
+        None => (0, None),
+    };
+    let deadline = duration.map(|d| Instant::now() + d);
     let mut next_snapshot = Instant::now() + SNAPSHOT_EVERY;
-    while Instant::now() < deadline && !stop::requested() {
+    let save = |learner: &Learner, session: &Session| -> Result<(), String> {
+        write_private(out, &toml(learner, session))?;
+        match state_path {
+            Some(p) => write_private(p, &state::save(learner, session)?),
+            None => Ok(()),
+        }
+    };
+    while deadline.is_none_or(|d| Instant::now() < d) && !stop::requested() {
         match g.poll_events(Duration::from_millis(250)) {
             Ok(events) => {
                 let now = SystemTime::now();
@@ -840,9 +1048,12 @@ pub fn run(
             Err(e) => return Err(format!("reading events: {e}")),
         }
         if Instant::now() >= next_snapshot {
+            if let Ok(repeats) = g.drain_aggregates() {
+                learner.add_repeats(&repeats, SystemTime::now());
+            }
             session.ended = SystemTime::now();
-            session.dropped = g.dropped().unwrap_or(0);
-            write_private(out, &toml(&learner, &session))?;
+            session.dropped = prior_dropped + g.dropped().unwrap_or(0);
+            save(&learner, &session)?;
             next_snapshot += SNAPSHOT_EVERY;
         }
     }
@@ -853,16 +1064,20 @@ pub fn run(
             learner.record(e, now);
         }
     }
+    if let Ok(repeats) = g.drain_aggregates() {
+        learner.add_repeats(&repeats, SystemTime::now());
+    }
     session.ended = SystemTime::now();
-    session.dropped = g.dropped().unwrap_or(0);
-    session.existing_userns = match (userns_at_start, userns::scan(Path::new("/proc"))) {
+    session.dropped = prior_dropped + g.dropped().unwrap_or(0);
+    let this_session = match (userns_at_start, userns::scan(Path::new("/proc"))) {
         (Some(a), Some(b)) => Some(userns::merge(a, b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,
     };
+    session.existing_userns = state::combine_userns(prior_existing.as_ref(), this_session);
     drop(g);
     learner.finish();
-    write_private(out, &toml(&learner, &session))?;
+    save(&learner, &session)?;
     Ok((learner, session))
 }
 

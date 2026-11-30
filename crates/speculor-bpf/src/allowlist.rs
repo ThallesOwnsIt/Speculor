@@ -83,6 +83,9 @@ struct Known {
     keys: Vec<ExeKey>,
     /// cgroup directory the service last resolved to.
     cgroup_dir: Option<PathBuf>,
+    /// While a unit is not running: its slice's cgroup directory, where its
+    /// cgroup will appear when it starts (at boot, often after the agent).
+    waiting_dir: Option<PathBuf>,
 }
 
 /// Turns specs into kernel rules and keeps them current.
@@ -120,9 +123,13 @@ impl Resolver {
                 Some(service) => match resolve_service(service) {
                     Ok((dir, id)) => {
                         known.cgroup_dir = Some(dir);
+                        known.waiting_dir = None;
                         Some(id)
                     }
                     Err(e) => {
+                        if let Service::Unit(unit) = service {
+                            known.waiting_dir = identity::unit_slice_cgroup(unit).ok();
+                        }
                         out.problems.push((i, e));
                         continue;
                     }
@@ -223,6 +230,12 @@ impl Resolver {
             }
             if let Some(dir) = &known.cgroup_dir {
                 add(dir);
+            }
+        }
+        // The slice itself: a waiting unit's cgroup is created inside it.
+        for dir in self.known.iter().filter_map(|k| k.waiting_dir.as_ref()) {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
             }
         }
         dirs
@@ -346,6 +359,25 @@ mod tests {
         let res = r.resolve();
         assert!(res.rules.is_empty());
         assert_eq!(res.problems.len(), 1);
+    }
+
+    #[test]
+    fn units_not_running_are_awaited_in_their_slice() {
+        // Every systemd host runs the journal in system.slice.
+        let Ok(slice) = identity::unit_slice_cgroup("systemd-journald.service") else {
+            return; // no systemd here (a container)
+        };
+        assert!(slice.ends_with("system.slice"), "{}", slice.display());
+        let mut r = Resolver::new(vec![AllowSpec {
+            service: Some(Service::Unit("speculor-not-started-xyz.service".into())),
+            ..spec()
+        }])
+        .unwrap();
+        let res = r.resolve();
+        assert!(res.rules.is_empty(), "not running: fail closed");
+        if let Some(dir) = r.known[0].waiting_dir.as_ref() {
+            assert!(r.watch_dirs().contains(dir), "its slice is watched");
+        }
     }
 
     #[test]

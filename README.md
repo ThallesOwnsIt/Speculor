@@ -16,23 +16,58 @@ vulnerable.
 
 ## Status
 
-Pre-alpha. Nothing blocks anything unless you run `speculor enforce` in the
-foreground; there is no daemon yet.
+Pre-alpha. Nothing blocks anything unless `speculor enforce` runs, in the
+foreground or as the `speculor` systemd service (see Install). As a service,
+its programs are held by systemd across a crash, restart or upgrade, with no
+gap; stopping the service detaches everything. Run by hand, exiting detaches
+everything.
 
 | Component | State |
 |---|---|
 | `speculor-core`: strict config loading, durable spool, retry backoff, file digests | Ported from the legacy prototype with defects fixed. Unit-tested, not yet wired into an agent |
 | `speculor posture`: host exposure report, no BPF required | Working, read-only. Reports enforcement tiers, kernel attack surface, fixes not yet running, and exposed services. With `--verify` (root), it confirms the tier of each guard hook live through the engine's self-test instead of inferring it. Tested on fake host trees and on real kernels (the developer's machine, and the CI runner on every push). Does not match specific flaws yet (that comes with the shield lifecycle) |
-| BPF engine | In progress. Guard programs on `socket_create`, `userns_create`, `kernel_module_request`, `kernel_read_file` (module loads) and `bprm_check_security` (execs by the kernel's usermode helper), each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified by the lab, which passes the self-test, audits, denies and respects scope at every working tier, on: Linux 7.3.5 (T1 and T1b); Ubuntu 24.04 without the BPF LSM active (T1b); and in VMs on upstream 5.15, 6.1, 6.6 and 6.12 (T1b without the BPF LSM, T1 once `bpf` is in `lsm=`). On 5.15, `userns_create` does not exist and is skipped. Events carry the identity facts allowlists will use: the executable key (stat device, inode, generation), the effective uid and the cgroup id. Their kernel and userspace values are verified to agree on 5.15 to 7.3, on btrfs (including colliding inodes across subvolumes) and ext4. Exposed through `posture --verify`. No daemon yet |
+| BPF engine | In progress. Guard programs on `socket_create`, `userns_create`, `kernel_module_request`, `kernel_read_file` (module loads), `bprm_check_security` (execs by the kernel's usermode helper), `socket_setsockopt` (x_tables options) and `fs_context_parse_param` (mount parameters), each at T1 and T1b, with per-hook rules, a canary self-test, and automatic tier selection (T1 first, T1b if T1 never fires). Verified by the lab, which passes the self-test, audits, denies and respects scope at every working tier, on: Linux 7.3.5 (T1 and T1b); Ubuntu 24.04 without the BPF LSM active (T1b); and in VMs on upstream 5.15, 6.1, 6.6 and 6.12 (T1b without the BPF LSM, T1 once `bpf` is in `lsm=`). On 5.15, `userns_create` does not exist and is skipped. Events carry the identity facts allowlists will use: the executable key (stat device, inode, generation), the effective uid and the cgroup id. Their kernel and userspace values are verified to agree on 5.15 to 7.3, on btrfs (including colliding inodes across subvolumes) and ext4. Exposed through `posture --verify`. No daemon yet |
 | Allowlist | Working in the lab, not yet driven by a daemon. Allow rules in the kernel, indexed by operation, match an executable together with a service (cgroup) or a user (effective uid); a rule naming only the executable is refused, since anyone can launch it and inject code into it. Rules are written with paths and systemd units in a TOML policy and resolved to kernel facts: only root-owned files in root-owned directories are accepted, and delegated cgroups are refused. A directory watcher re-resolves rules after package upgrades and unit restarts; a process still running the old file keeps its rule until it exits. Verified in VMs on 5.15, 6.1, 6.6, 6.12 and 7.3, from ext4 and from a btrfs subvolume |
-| `speculor learn`: learning mode | Working in the lab. Audits, never denies, what a shield could cut (rare socket families, user namespaces, module autoload), records which program, service and user did each, and writes candidate allow rules for review. Rules are proposed in the strongest form the facts support; coarse ones are written disabled. Module requests also record their origin: user process with or without `CAP_SYS_MODULE`, or kernel thread (by the kernel function it runs, flagging functions that act on behalf of user requests), with the kernel call chain. Verified end to end in VMs on 5.15 to 7.3: learn, then enforce the learned policy, which allows what was learned and denies a byte-identical copy, another user and an unidentifiable (tmpfs) program |
+| Default cut (P9) | Working in the lab. Socket families in three tiers: everyday ones (unix, inet, inet6, netlink) are never cut; specialized ones (packet, vsock, xdp and others) are cut and allowed per program where a host uses them; every other family is cut. User namespaces are cut two ways: creating them, and, on networks a user namespace owns, the operations an unprivileged user reaches only that way: by default netfilter configuration over both of its channels, the nf_tables netlink socket and the x_tables socket options (iptables, ip6tables, arptables, ebtables). The test is the socket's network, not the caller, so a socket handed out of the namespace is caught too; root inside a namespace is caught, host firewalls are left alone. Mounts set up from a user namespace are cut too, in both mount APIs, before the filesystem parses a parameter: every filesystem only the host can mount (the mount could never succeed there, so nothing legitimate breaks) and cgroup v1 by default, and overlay where learning saw no rootless container mount one. A live CVE-2024-1086 exploit is stopped by the inside cut alone, with creation left open. Verified in VMs on 5.15 (inside cut only: the creation hook does not exist there), 6.1, 6.6, 6.12 and 7.3 |
+| `speculor learn`: learning mode | Working in the lab. Writes the default cut for the host: creating user namespaces is cut only if nothing created one and no process lived in one (containers started earlier); otherwise creation stays open and the inside cut protects. The file warns, before the policy, about programs the policy would break and about what a short learning window cannot see. With `--state` it accumulates across restarts and reboots (the `speculor-learn` service starts early at every boot). Audits, never denies, what a shield could cut (rare socket families, user namespaces, module autoload), records which program, service and user did each, and writes candidate allow rules for review. Rules are proposed in the strongest form the facts support; coarse ones are written disabled. Module requests also record their origin: user process with or without `CAP_SYS_MODULE`, or kernel thread (by the kernel function it runs, flagging functions that act on behalf of user requests), with the kernel call chain. Verified end to end in VMs on 5.15 to 7.3: learn, then enforce the learned policy, which allows what was learned and denies a byte-identical copy, another user and an unidentifiable (tmpfs) program |
 | Module autoload controls | Working in the lab, not yet driven by a daemon. Three authorizations. **Request:** a decision matrix by origin (user process with or without `CAP_SYS_MODULE`, kernel thread by the kernel function it runs, with functions that act on behalf of user requests never trusted as internal) and by module class (risky or other). **Load:** an integrity gate (the module file and every directory above it owned by root, writable by no one else, inside `/lib/modules`) and shield blocks by module name, compressed modules included. **Executor:** the kernel's usermode helper may only run root-owned files, which defeats the `modprobe_path` overwrite. Verified in VMs on 5.15, 6.1, 6.6, 6.12 and 7.3 |
-| `speculor enforce`: foreground enforcement | Working in the lab. Applies a policy file: its `[cut]` (rare socket families, user namespaces, the module-autoload matrix, module integrity and shield blocks, the usermode-helper gate) is denied unless an allow rule or an approved kernel pair matches. Proves every hook with its self-test, keeps rules current across upgrades and restarts, reports one line per decision, and detaches everything on exit (nothing pinned). `--observe` rehearses a policy without denying. Verified in VMs on 5.15 to 7.3: learn, rehearse, enforce on every process, including a planted `modprobe_path` that never runs |
+| `speculor enforce`: enforcement | Working in the lab, in the foreground or as the `speculor` service. Each denial names the surface and why; the first one per program adds the commands to undo it. While running: reload the policy (SIGHUP; a file that does not parse leaves the current policy in force), stop cutting user namespace creation at once while the inside cut stays (SIGUSR1), cut it again (SIGUSR2). Allow rules naming a service that starts later (at boot) take effect when its cgroup appears. Repeated decisions are counted in the kernel and reported once per 10 seconds, so a flood cannot fill the log. As a service it hands its programs to systemd's descriptor store: a new process attaches and proves its own before the old ones go, so a crash, restart or upgrade leaves no gap; verified with a stand-in for systemd in VMs on 5.15 to 7.3. Applies a policy file: its `[cut]` (rare socket families, user namespaces, the module-autoload matrix, module integrity and shield blocks, the usermode-helper gate) is denied unless an allow rule or an approved kernel pair matches. Proves every hook with its self-test, keeps rules current across upgrades and restarts, reports one line per decision, and detaches everything on exit (nothing pinned). `--observe` rehearses a policy without denying. Verified in VMs on 5.15 to 7.3: learn, rehearse, enforce on every process, including a planted `modprobe_path` that never runs |
 | Shield format, lifecycle | Not started |
 | Fleet server | Not started |
 
 A component is listed as working only when a test exercises it on a real
 kernel. This repository supersedes the legacy prototype.
+
+## Install (as a service)
+
+On a systemd host with BTF (`/sys/kernel/btf/vmlinux`), from this repository,
+as your user (it asks sudo for the install):
+
+```sh
+scripts/install.sh
+```
+
+Then learn, review, rehearse, enforce:
+
+```sh
+sudo systemctl enable --now speculor-learn        # audit only; spans reboots
+journalctl -u speculor-learn -f
+sudo less /var/lib/speculor/learned.toml           # candidates, rewritten every minute
+sudo cp /var/lib/speculor/learned.toml /etc/speculor/policy.toml   # after review
+sudo speculor policy check /etc/speculor/policy.toml
+sudo systemctl enable --now speculor               # starts in --observe
+journalctl -u speculor -f                          # AUDIT: what would be denied
+# to enforce: empty SPECULOR_ARGS in /etc/speculor/speculor.env, then
+sudo systemctl restart speculor
+```
+
+Controls while it runs: `sudo systemctl reload speculor` after editing the
+policy; `sudo systemctl kill -s USR1 speculor` stops cutting user namespace
+creation at once (the operations cut inside them stay cut); `-s USR2` cuts it
+again; `sudo systemctl stop speculor` detaches everything. Let learning see a
+reboot and a package upgrade before enforcing, and read the warnings at the
+top of the learned file. `scripts/install.sh --uninstall` removes the binary
+and the units and keeps your policy and what was learned.
 
 ## Building
 
@@ -82,6 +117,9 @@ scripts/vm-lab.sh v6.6.30 "lsm=lockdown,capability,landlock,yama,apparmor,bpf"
 scripts/vm-identity.sh       # identity facts, kernel vs userspace
 scripts/vm-allowlist.sh      # allow rules, upgrades and restarts
 scripts/vm-learn.sh          # learn, rehearse, then enforce the learned policy
+scripts/vm-userns.sh         # user namespace cuts and the operator's controls
+scripts/vm-persist.sh        # learning across two boots (learn --state)
+scripts/vm-fdstore.sh        # continuity: crash, takeover with no gap, stop (systemd stand-in)
 scripts/vm-matrix.sh         # autoload matrix, load and executor stages (VM only)
 ```
 
@@ -91,7 +129,8 @@ scripts/vm-matrix.sh         # autoload matrix, load and executor stages (VM onl
 crates/speculor-agent  the agent and the `speculor` CLI (posture, learn, policy)
 crates/speculor-bpf    BPF programs (C, CO-RE) and their loader
 crates/speculor-core   shared userspace plumbing
-scripts                developer tooling (vmlinux.h generation)
+packaging              systemd units and the service's settings
+scripts                install script and developer tooling (VM labs, vmlinux.h)
 ```
 
 Design decisions (ADRs) are kept outside this repository. Code comments refer

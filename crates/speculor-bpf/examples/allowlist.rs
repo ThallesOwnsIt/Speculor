@@ -9,8 +9,14 @@
 //! Child modes (used by this lab and by `scripts/vm-learn.sh` and
 //! `scripts/vm-userns.sh`): `--child-alg`, `--child-userns`,
 //! `--child-socket <family> [type] [protocol]`,
-//! `--child-userns-socket <family> [type] [protocol]`,
-//! `--child-alg-bind <type> <name>`.
+//! `--child-userns-socket <family> [type] [protocol]` (new user and network
+//! namespaces), `--child-userns-only-socket <family> [type] [protocol]` (new
+//! user namespace, the host's network), `--child-xtables [level] [option]`,
+//! `--child-userns-xtables [level] [option]`,
+//! `--child-xtables-handoff [level] [option]`,
+//! `--child-fsconfig <type> [key] [value]`,
+//! `--child-userns-fsconfig <type> [key] [value]`,
+//! `--child-fsconfig-handoff <type> [key] [value]`, `--child-alg-bind <type> <name>`.
 //! `scripts/vm-allowlist.sh` prepares the filesystems and runs it.
 
 use std::path::{Path, PathBuf};
@@ -43,10 +49,46 @@ fn main() -> ExitCode {
             args.get(4).and_then(|p| p.parse().ok()),
         ),
         Some("--child-userns-socket") => child_userns_socket(
+            libc::CLONE_NEWUSER | libc::CLONE_NEWNET,
             args.get(2).and_then(|f| f.parse().ok()),
             args.get(3).and_then(|t| t.parse().ok()).unwrap_or(2),
             args.get(4).and_then(|p| p.parse().ok()),
         ),
+        Some("--child-userns-only-socket") => child_userns_socket(
+            libc::CLONE_NEWUSER,
+            args.get(2).and_then(|f| f.parse().ok()),
+            args.get(3).and_then(|t| t.parse().ok()).unwrap_or(2),
+            args.get(4).and_then(|p| p.parse().ok()),
+        ),
+        Some(
+            mode @ ("--child-fsconfig" | "--child-userns-fsconfig" | "--child-fsconfig-handoff"),
+        ) => {
+            let fs = args.get(2).map_or("", String::as_str);
+            let key = args.get(3).map(String::as_str);
+            let value = args.get(4).map(String::as_str);
+            match mode {
+                "--child-fsconfig" => child_fsconfig(fs, key, value),
+                "--child-userns-fsconfig" => {
+                    match enter_namespaces(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) {
+                        Err(code) => code,
+                        Ok(()) => child_fsconfig(fs, key, value),
+                    }
+                }
+                _ => child_fsconfig_handoff(fs, key, value),
+            }
+        }
+        Some(mode @ ("--child-xtables" | "--child-userns-xtables" | "--child-xtables-handoff")) => {
+            let level = args.get(2).and_then(|l| l.parse().ok()).unwrap_or(0);
+            let option = args
+                .get(3)
+                .and_then(|o| o.parse().ok())
+                .unwrap_or(IPT_SO_SET_REPLACE);
+            match mode {
+                "--child-xtables" => child_xtables(level, option),
+                "--child-userns-xtables" => child_userns_xtables(level, option),
+                _ => child_xtables_handoff(level, option),
+            }
+        }
         Some("--child-alg-bind") => child_alg_bind(
             args.get(2).map_or("", String::as_str),
             args.get(3).map_or("", String::as_str),
@@ -89,22 +131,290 @@ fn child_socket(family: Option<i32>, kind: i32, protocol: Option<i32>) -> ExitCo
     }
 }
 
-/// Enters a new user and network namespace, as an unprivileged exploit does
-/// to gain CAP_NET_ADMIN there, then asks for a socket like `--child-socket`
-/// (e.g. 16 3 12: netlink, NETLINK_NETFILTER, which configures nf_tables).
-/// Exit 0 if created, 1 if the socket was denied, 3 if the namespaces could
-/// not be created (EPERM: user namespace creation cut), 2 otherwise.
-#[allow(unsafe_code)]
-fn child_userns_socket(family: Option<i32>, kind: i32, protocol: Option<i32>) -> ExitCode {
-    // SAFETY: unshare takes a flag word and touches no memory of ours. This
-    // process is single-threaded, as CLONE_NEWUSER requires.
-    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
-        return match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EPERM) => ExitCode::from(3),
-            _ => ExitCode::from(2),
-        };
+/// Enters new namespaces (`flags`: a user namespace, and a network one too
+/// as an unprivileged exploit does to gain CAP_NET_ADMIN there), then asks
+/// for a socket like `--child-socket` (e.g. 16 3 12: netlink,
+/// NETLINK_NETFILTER, which configures nf_tables). Exit 0 if created, 1 if
+/// the socket was denied, 3 if the namespaces could not be created (EPERM:
+/// user namespace creation cut), 2 otherwise.
+fn child_userns_socket(
+    flags: libc::c_int,
+    family: Option<i32>,
+    kind: i32,
+    protocol: Option<i32>,
+) -> ExitCode {
+    if let Err(code) = enter_namespaces(flags) {
+        return code;
     }
     child_socket(family, kind, protocol)
+}
+
+/// `IPT_SO_SET_REPLACE`: replaces an iptables table.
+const IPT_SO_SET_REPLACE: i32 = 64;
+const SOL_IPV6: i32 = 41;
+
+#[allow(unsafe_code)]
+fn enter_namespaces(flags: libc::c_int) -> Result<(), ExitCode> {
+    // SAFETY: unshare takes a flag word and touches no memory of ours. The
+    // caller is single-threaded, as CLONE_NEWUSER requires.
+    if unsafe { libc::unshare(flags) } == 0 {
+        return Ok(());
+    }
+    Err(match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM) => ExitCode::from(3),
+        _ => ExitCode::from(2),
+    })
+}
+
+/// A socket the x_tables option `level` applies to.
+fn xtables_socket(level: i32) -> std::io::Result<Socket> {
+    let domain = if level == SOL_IPV6 {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    Socket::new(domain, Type::DGRAM, None)
+}
+
+/// Sets x_tables option `option` at `level` on `fd`, with no data: the
+/// kernel refuses the empty table, but only after Speculor's hook and its
+/// own capability check. 1 if denied (EPERM), 0 if the call got past both.
+#[allow(unsafe_code)]
+fn set_xtables(fd: std::os::fd::RawFd, level: i32, option: i32) -> ExitCode {
+    // SAFETY: a null option value of length 0 is valid to pass; the kernel
+    // reads nothing of ours.
+    let rc = unsafe { libc::setsockopt(fd, level, option, std::ptr::null(), 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        ExitCode::from(DENIED as u8)
+    } else {
+        ExitCode::from(OK as u8)
+    }
+}
+
+/// x_tables configuration on a socket of this process's network.
+fn child_xtables(level: i32, option: i32) -> ExitCode {
+    match xtables_socket(level) {
+        Ok(s) => set_xtables(std::os::fd::AsRawFd::as_raw_fd(&s), level, option),
+        Err(_) => ExitCode::from(2),
+    }
+}
+
+/// x_tables configuration from inside new user and network namespaces.
+fn child_userns_xtables(level: i32, option: i32) -> ExitCode {
+    if let Err(code) = enter_namespaces(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) {
+        return code;
+    }
+    child_xtables(level, option)
+}
+
+/// The way around a check on the caller's credentials (ADR 0006): a child
+/// enters new user and network namespaces, creates a socket there and hands
+/// it to this process, still in the initial user namespace, which as the
+/// namespace's owner holds every capability in it and configures x_tables
+/// on that socket. 1 if denied, 0 if the call got through, 3 if the child
+/// could not create its namespaces, 2 otherwise.
+#[allow(unsafe_code)]
+fn child_xtables_handoff(level: i32, option: i32) -> ExitCode {
+    let mut pair = [0 as libc::c_int; 2];
+    // SAFETY: `pair` has room for the two descriptors socketpair writes.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) } != 0 {
+        return ExitCode::from(2);
+    }
+    // SAFETY: this process is single-threaded; the child only makes
+    // syscalls and then calls _exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return ExitCode::from(2);
+    }
+    if pid == 0 {
+        let code = match enter_namespaces(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) {
+            Err(_) => 3,
+            Ok(()) => match xtables_socket(level) {
+                Ok(s) => {
+                    if send_fd(pair[1], std::os::fd::AsRawFd::as_raw_fd(&s)) {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                Err(_) => 2,
+            },
+        };
+        // SAFETY: ends the forked child without running the parent's exit
+        // handlers.
+        unsafe { libc::_exit(code) };
+    }
+    let fd = recv_fd(pair[0]);
+    let mut status = 0;
+    // SAFETY: `pid` is our child; `status` is a valid out pointer.
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    match fd {
+        Some(fd) => {
+            let code = set_xtables(fd, level, option);
+            // SAFETY: `fd` was received above and is ours to close.
+            unsafe { libc::close(fd) };
+            code
+        }
+        None if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3 => ExitCode::from(3),
+        None => ExitCode::from(2),
+    }
+}
+
+/// Opens a mount context for filesystem `fs` (fsopen). Its user namespace
+/// is this process's. `None` if the kernel refuses (printed).
+#[allow(unsafe_code)]
+fn fsopen(fs: &str) -> Option<libc::c_int> {
+    let name = std::ffi::CString::new(fs).ok()?;
+    // SAFETY: fsopen takes a C string and flags; the result is checked.
+    let fd = unsafe { libc::syscall(libc::SYS_fsopen, name.as_ptr(), 0) };
+    if fd < 0 {
+        eprintln!("fsopen({fs}): {}", std::io::Error::last_os_error());
+        return None;
+    }
+    Some(fd as libc::c_int)
+}
+
+/// Sets one parameter on mount context `fd` (fsconfig: a string, or a flag
+/// without a value), and nothing else: no mount is created. 1 if denied
+/// (EPERM), 0 if the filesystem got the parameter (whether or not it
+/// accepted it).
+#[allow(unsafe_code)]
+fn fsconfig(fd: libc::c_int, key: Option<&str>, value: Option<&str>) -> ExitCode {
+    const FSCONFIG_SET_FLAG: libc::c_long = 0;
+    const FSCONFIG_SET_STRING: libc::c_long = 1;
+    let key = std::ffi::CString::new(key.unwrap_or("source")).unwrap_or_default();
+    let value = value.and_then(|v| std::ffi::CString::new(v).ok());
+    let (cmd, val) = match &value {
+        Some(v) => (FSCONFIG_SET_STRING, v.as_ptr()),
+        None => (FSCONFIG_SET_FLAG, std::ptr::null()),
+    };
+    // SAFETY: fd is an open mount context; key and value are C strings or
+    // null for a flag.
+    let rc = unsafe { libc::syscall(libc::SYS_fsconfig, fd, cmd, key.as_ptr(), val, 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        ExitCode::from(DENIED as u8)
+    } else {
+        ExitCode::from(OK as u8)
+    }
+}
+
+fn child_fsconfig(fs: &str, key: Option<&str>, value: Option<&str>) -> ExitCode {
+    match fsopen(fs) {
+        Some(fd) => fsconfig(fd, key, value),
+        None => ExitCode::from(2),
+    }
+}
+
+/// A child enters new user and mount namespaces and opens a mount context
+/// there; this process, still in the initial user namespace, sets the
+/// parameter on it. The context keeps its creator's user namespace, which
+/// is what the cut looks at. 1 if denied, 0 if not, 3 if the child could not
+/// create its namespaces, 2 otherwise.
+#[allow(unsafe_code)]
+fn child_fsconfig_handoff(fs: &str, key: Option<&str>, value: Option<&str>) -> ExitCode {
+    let mut pair = [0 as libc::c_int; 2];
+    // SAFETY: `pair` has room for the two descriptors socketpair writes.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) } != 0 {
+        return ExitCode::from(2);
+    }
+    // SAFETY: this process is single-threaded; the child only makes
+    // syscalls and then calls _exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return ExitCode::from(2);
+    }
+    if pid == 0 {
+        let code = match enter_namespaces(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) {
+            Err(_) => 3,
+            Ok(()) => match fsopen(fs) {
+                Some(fd) if send_fd(pair[1], fd) => 0,
+                _ => 2,
+            },
+        };
+        // SAFETY: ends the forked child without running the parent's exit
+        // handlers.
+        unsafe { libc::_exit(code) };
+    }
+    let fd = recv_fd(pair[0]);
+    let mut status = 0;
+    // SAFETY: `pid` is our child; `status` is a valid out pointer.
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    match fd {
+        Some(fd) => {
+            let code = fsconfig(fd, key, value);
+            // SAFETY: `fd` was received above and is ours to close.
+            unsafe { libc::close(fd) };
+            code
+        }
+        None if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3 => ExitCode::from(3),
+        None => ExitCode::from(2),
+    }
+}
+
+/// Sends `fd` over the unix socket `via` (SCM_RIGHTS).
+#[allow(unsafe_code)]
+fn send_fd(via: libc::c_int, fd: libc::c_int) -> bool {
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: CMSG_SPACE is a pure size computation.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: an all-zero msghdr is valid; the fields set below point at
+    // buffers that outlive the sendmsg call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    // SAFETY: msg_control has room for one cmsg carrying one int (CMSG_SPACE
+    // above), so CMSG_FIRSTHDR is non-null and CMSG_DATA is in bounds.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), fd);
+        libc::sendmsg(via, &msg, 0) == 1
+    }
+}
+
+/// Receives a descriptor sent with [`send_fd`].
+#[allow(unsafe_code)]
+fn recv_fd(via: libc::c_int) -> Option<libc::c_int> {
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: CMSG_SPACE is a pure size computation.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: as in send_fd; recvmsg fills the buffers it is given.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    // SAFETY: recvmsg writes within the buffers described by `msg`; the cmsg
+    // is checked for the expected type before its data is read.
+    unsafe {
+        if libc::recvmsg(via, &mut msg, 0) < 1 {
+            return None;
+        }
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null()
+            || (*cmsg).cmsg_level != libc::SOL_SOCKET
+            || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+        {
+            return None;
+        }
+        Some(std::ptr::read_unaligned(
+            libc::CMSG_DATA(cmsg).cast::<libc::c_int>(),
+        ))
+    }
 }
 
 /// Binds an AF_ALG socket to `name` of `kind` ("aead", "skcipher"), which

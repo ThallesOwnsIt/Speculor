@@ -38,6 +38,7 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   # nf_tables configuration inside a user namespace (ADR 0006): learned with
   # its protocol, proposed disabled (the user could inject into the program).
   $nobody "$w/me/app" --child-userns-socket 16 3 12
+  $nobody "$w/me/app" --child-userns-xtables      # x_tables, same cut (setsockopt)
   in_svc "$w/me/app" --child-alg           # what + where
   $nobody "$w/mt/app" --child-alg          # tmpfs: coarse, disabled
   $nobody "$w/me/app" --child-socket 19    # AF_ECONET + module net-pf-19
@@ -105,7 +106,7 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   # P9 (ADR 0006): a user namespace was created while learning, so creating
   # them stays open, and nf_tables configuration is cut inside them.
   if grep -q '^userns = false' "$w/learned.toml" \
-     && grep -q '^userns_inside = \["netlink-netfilter"\]' "$w/learned.toml"; then
+     && grep -q '^userns_inside = \["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup", "fs-overlay"\]' "$w/learned.toml"; then
     echo "  PASS  learned cut: creation open, netfilter cut inside user namespaces"
   else
     echo "  FAIL  learned cut: creation open, netfilter cut inside user namespaces"; fails=$((fails+1))
@@ -119,6 +120,7 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   expect deny $nobody "$w/me/app" --child-userns-socket 16 3 12
   expect deny $nobody "$w/me/other" --child-userns-socket 16 3 12
   expect allow $nobody "$w/me/other" --child-userns-socket 16 3 0
+  expect deny $nobody "$w/me/other" --child-userns-xtables
   # Module autoload by a program nobody learned. Rare families never get
   # that far (the socket cut denies them first), so use SCTP over IPv4: an
   # everyday family whose protocol module is autoloaded.

@@ -9,8 +9,9 @@
 //! ```
 //!
 //! Fields: `hook` (required), `family` and optionally `protocol`
-//! (socket_create), `module` (kernel_module_request), `exe`, one of `unit`
-//! or `cgroup`, and `euid`. A rule needs `unit`, `cgroup` or `euid`; `exe`
+//! (socket_create), `module` (kernel_module_request), `fs`
+//! (fs_context_parse_param, the filesystem type), `exe`, one of `unit` or
+//! `cgroup`, and `euid`. A rule needs `unit`, `cgroup` or `euid`; `exe`
 //! never stands alone (ADR 0004). Unknown fields are errors, so a typo
 //! cannot silently widen or narrow a rule.
 //!
@@ -22,7 +23,8 @@
 //! [cut]
 //! socket_families = "rare"     # all but unix, inet, inet6, netlink; or [38, 19]
 //! userns = true                # creating user namespaces
-//! userns_inside = ["netlink-netfilter"]  # cut inside user namespaces (ADR 0006)
+//! userns_inside = ["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup"]
+//!                              # cut inside user namespaces (ADR 0006)
 //! module_autoload = true       # the request matrix of ADR 0005
 //! risky_modules = ["net-pf-38", "algif-*"]
 //! blocked_modules = []         # refused at load, whoever asks
@@ -109,57 +111,115 @@ impl Families {
     }
 }
 
-/// A socket operation cut for callers inside a user namespace (ADR 0006).
-/// Written `netlink-netfilter`, or `16/12`, or `17/*` for every protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UsernsOp {
-    pub family: u32,
-    /// `None`: every protocol of the family.
-    pub protocol: Option<i32>,
+/// An operation cut where a user namespace other than the initial one
+/// gives an unprivileged user capabilities (ADR 0006): networks it owns,
+/// mounts set up from it. Written `netlink-netfilter`, `16/12`, `17/*`
+/// (every protocol), `xtables`, `fs-host-only` or `fs-<type>`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UsernsOp {
+    /// Creating a socket of this family and protocol (`None`: any).
+    Socket { family: u32, protocol: Option<i32> },
+    /// Configuring the legacy netfilter tables over setsockopt: iptables,
+    /// ip6tables, arptables and ebtables (x_tables).
+    Xtables,
+    /// The parameters of every filesystem only the host can mount (no
+    /// `FS_USERNS_MOUNT`): the mount could never succeed from a user
+    /// namespace, but the parameters reach the filesystem's parser first.
+    FsHostOnly,
+    /// Mounting this filesystem type, as the kernel names it (`cgroup` is
+    /// cgroup v1, `overlay`, `fuse`).
+    Fs(String),
 }
+
+/// Kernel filesystem type names: short, without spaces or slashes.
+fn valid_fs_type(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() < 32
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// The x_tables configuration options, `(level, option name)`: the
+/// setsockopt twin of NETLINK_NETFILTER. In `include/uapi/linux/netfilter*`.
+pub const XTABLES_SOCKOPTS: [(i32, i32, &str); 8] = [
+    (0, 64, "IPT_SO_SET_REPLACE"),
+    (0, 65, "IPT_SO_SET_ADD_COUNTERS"),
+    (0, 96, "ARPT_SO_SET_REPLACE"),
+    (0, 97, "ARPT_SO_SET_ADD_COUNTERS"),
+    (0, 128, "EBT_SO_SET_ENTRIES"),
+    (0, 129, "EBT_SO_SET_COUNTERS"),
+    (41, 64, "IP6T_SO_SET_REPLACE"),
+    (41, 65, "IP6T_SO_SET_ADD_COUNTERS"),
+];
 
 impl UsernsOp {
     /// nf_tables configuration (`NETLINK_NETFILTER`).
-    pub const NETFILTER: Self = Self {
+    pub const NETFILTER: Self = Self::Socket {
         family: AF_NETLINK,
         protocol: Some(12),
     };
 
+    /// cgroup v1 (`cgroup2` is v2).
+    pub fn cgroup_v1() -> Self {
+        Self::Fs("cgroup".into())
+    }
+
+    pub fn overlay() -> Self {
+        Self::Fs("overlay".into())
+    }
+
     pub fn parse(s: &str) -> Result<Self, String> {
         let bad = || {
             format!(
-                "cut.userns_inside: {s:?} is not \"netlink-<protocol>\" or \"<family>/<protocol>\" \
-                 (protocol may be *)"
+                "cut.userns_inside: {s:?} is not \"netlink-<protocol>\", \"<family>/<protocol>\" \
+                 (protocol may be *), \"xtables\", \"fs-host-only\" or \"fs-<type>\""
             )
         };
-        let op = if let Some(name) = s.strip_prefix("netlink-") {
-            Self {
-                family: AF_NETLINK,
-                protocol: Some(names::netlink_protocol_by_name(name).ok_or_else(bad)?),
-            }
+        match s {
+            "xtables" => return Ok(Self::Xtables),
+            "fs-host-only" => return Ok(Self::FsHostOnly),
+            _ => {}
+        }
+        if let Some(t) = s.strip_prefix("fs-") {
+            return if valid_fs_type(t) {
+                Ok(Self::Fs(t.to_string()))
+            } else {
+                Err(bad())
+            };
+        }
+        let (family, protocol) = if let Some(name) = s.strip_prefix("netlink-") {
+            (
+                AF_NETLINK,
+                Some(names::netlink_protocol_by_name(name).ok_or_else(bad)?),
+            )
         } else {
             let (f, p) = s.split_once('/').ok_or_else(bad)?;
-            Self {
-                family: f.trim().parse().map_err(|_| bad())?,
-                protocol: match p.trim() {
+            (
+                f.trim().parse().map_err(|_| bad())?,
+                match p.trim() {
                     "*" => None,
                     p => Some(p.parse().map_err(|_| bad())?),
                 },
-            }
+            )
         };
-        if op.family >= MAX_FAMILY {
+        if family >= MAX_FAMILY {
             return Err(format!(
-                "cut.userns_inside: socket family {} is out of range",
-                op.family
+                "cut.userns_inside: socket family {family} is out of range"
             ));
         }
-        Ok(op)
+        Ok(Self::Socket { family, protocol })
     }
 
     /// The policy spelling: a name when there is one.
     pub fn name(&self) -> String {
-        match (self.family, self.protocol) {
-            (AF_NETLINK, Some(p)) if names::netlink_protocol_name(p).is_some() => format!(
+        match *self {
+            Self::Xtables => "xtables".into(),
+            Self::FsHostOnly => "fs-host-only".into(),
+            Self::Fs(ref t) => format!("fs-{t}"),
+            Self::Socket {
+                family: AF_NETLINK,
+                protocol: Some(p),
+            } if names::netlink_protocol_name(p).is_some() => format!(
                 "netlink-{}",
                 names::netlink_protocol_name(p)
                     .unwrap_or_default()
@@ -167,22 +227,106 @@ impl UsernsOp {
                     .to_ascii_lowercase()
                     .replace('_', "-")
             ),
-            (f, Some(p)) => format!("{f}/{p}"),
-            (f, None) => format!("{f}/*"),
+            Self::Socket {
+                family,
+                protocol: Some(p),
+            } => format!("{family}/{p}"),
+            Self::Socket {
+                family,
+                protocol: None,
+            } => format!("{family}/*"),
         }
     }
 
     /// For people: `AF_NETLINK/NETLINK_NETFILTER (16/12)`.
     pub fn describe(&self) -> String {
-        names::socket_name(self.family, self.protocol)
+        match *self {
+            Self::Socket { family, protocol } => names::socket_name(family, protocol),
+            Self::Xtables => {
+                "x_tables configuration (iptables, ip6tables, arptables, ebtables)".into()
+            }
+            Self::FsHostOnly => {
+                "mounting filesystems only the host can mount (ext4, xfs, 9p...)".into()
+            }
+            Self::Fs(ref t) => format!("mounting {}", fs_name(t)),
+        }
+    }
+
+    /// The hook that cuts it.
+    pub fn hook(&self) -> Hook {
+        match self {
+            Self::Socket { .. } => Hook::SocketCreate,
+            Self::Xtables => Hook::SocketSetsockopt,
+            Self::FsHostOnly | Self::Fs(_) => Hook::FsContextParseParam,
+        }
+    }
+}
+
+/// The name of a socket option the x_tables cut covers, for people:
+/// `IPT_SO_SET_REPLACE`.
+pub fn sockopt_name(level: i32, optname: i32) -> String {
+    XTABLES_SOCKOPTS
+        .iter()
+        .find(|(l, n, _)| *l == level && *n == optname)
+        .map_or_else(
+            || format!("level {level} option {optname}"),
+            |(_, _, name)| (*name).to_string(),
+        )
+}
+
+/// A filesystem type for people: `cgroup` is cgroup v1.
+pub fn fs_name(t: &str) -> String {
+    match t {
+        "cgroup" => "cgroup (v1)".into(),
+        t => t.to_string(),
+    }
+}
+
+/// The socket operations among `ops`, as the guard takes them.
+pub fn inside_sockets(ops: &[UsernsOp]) -> Vec<(u32, Option<i32>)> {
+    ops.iter()
+        .filter_map(|op| match *op {
+            UsernsOp::Socket { family, protocol } => Some((family, protocol)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The mount cuts among `ops`, as the guard takes them: whether every
+/// filesystem only the host can mount is cut, and the types cut by name.
+pub fn inside_fs(ops: &[UsernsOp]) -> (bool, Vec<&str>) {
+    let types = ops
+        .iter()
+        .filter_map(|op| match op {
+            UsernsOp::Fs(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    (ops.contains(&UsernsOp::FsHostOnly), types)
+}
+
+/// The socket options among `ops`, `(level, name)`, as the guard takes them.
+pub fn inside_sockopts(ops: &[UsernsOp]) -> Vec<(i32, i32)> {
+    if ops.contains(&UsernsOp::Xtables) {
+        XTABLES_SOCKOPTS.iter().map(|(l, n, _)| (*l, *n)).collect()
+    } else {
+        Vec::new()
     }
 }
 
 /// The operations P9 (ADR 0006) cuts inside user namespaces by default:
-/// the ones that are clearly dangerous and rarely legitimate there. The rest
-/// is the operator's choice.
+/// netfilter configuration over both of its channels (netlink and
+/// setsockopt), filesystems only the host can mount, and cgroup v1 (D21):
+/// clearly dangerous, and rarely or never legitimate there. Learning adds
+/// overlay where no overlay was mounted inside a user namespace (D21); the
+/// rest is the operator's choice.
 pub fn default_userns_inside() -> Vec<UsernsOp> {
-    vec![UsernsOp::NETFILTER]
+    vec![
+        UsernsOp::NETFILTER,
+        UsernsOp::Xtables,
+        UsernsOp::FsHostOnly,
+        UsernsOp::cgroup_v1(),
+    ]
 }
 
 /// What a policy denies unless an allow rule matches.
@@ -317,6 +461,8 @@ struct AllowEntry {
     family: Option<u32>,
     protocol: Option<i32>,
     module: Option<String>,
+    /// fs_context_parse_param: the filesystem type.
+    fs: Option<String>,
     exe: Option<PathBuf>,
     unit: Option<String>,
     cgroup: Option<PathBuf>,
@@ -355,11 +501,34 @@ fn allow_specs(entries: Vec<AllowEntry>) -> Result<Vec<AllowSpec>, String> {
             {
                 return Err(format!("rule {n}: exe must be an absolute path"));
             }
+            let module = match (hook, e.module, e.fs) {
+                (_, Some(_), Some(_)) => {
+                    return Err(format!("rule {n}: give either module or fs, not both"));
+                }
+                (Hook::FsContextParseParam, Some(_), None) => {
+                    return Err(format!(
+                        "rule {n}: fs_context_parse_param rules name a filesystem with fs, \
+                         not module"
+                    ));
+                }
+                (Hook::FsContextParseParam, None, fs) => match fs {
+                    Some(t) if !valid_fs_type(&t) => {
+                        return Err(format!("rule {n}: bad filesystem type {t:?}"));
+                    }
+                    fs => fs,
+                },
+                (_, _, Some(_)) => {
+                    return Err(format!(
+                        "rule {n}: only fs_context_parse_param rules take fs"
+                    ));
+                }
+                (_, module, None) => module,
+            };
             let spec = AllowSpec {
                 hook,
                 family: e.family,
                 protocol: e.protocol,
-                module: e.module,
+                module,
                 exe: e.exe,
                 service,
                 euid: e.euid,
@@ -440,8 +609,10 @@ pub fn render_spec(spec: &AllowSpec) -> Option<String> {
     if let Some(p) = spec.protocol {
         s += &format!("protocol = {p}\n");
     }
-    if let Some(m) = &spec.module {
-        s += &format!("module = {}\n", toml_str(m));
+    match (&spec.module, spec.hook) {
+        (Some(t), Hook::FsContextParseParam) => s += &format!("fs = {}\n", toml_str(t)),
+        (Some(m), _) => s += &format!("module = {}\n", toml_str(m)),
+        (None, _) => {}
     }
     if let Some(exe) = &spec.exe {
         s += &format!("exe = {}\n", toml_str(exe.to_str()?));
@@ -580,11 +751,11 @@ mod tests {
             cut.userns_inside,
             vec![
                 UsernsOp::NETFILTER,
-                UsernsOp {
+                UsernsOp::Socket {
                     family: 16,
                     protocol: Some(0)
                 },
-                UsernsOp {
+                UsernsOp::Socket {
                     family: 17,
                     protocol: None
                 },
@@ -597,7 +768,45 @@ mod tests {
             UsernsOp::NETFILTER.describe(),
             "AF_NETLINK/NETLINK_NETFILTER (16/12)"
         );
-        assert_eq!(default_userns_inside(), vec![UsernsOp::NETFILTER]);
+        assert_eq!(
+            default_userns_inside(),
+            vec![
+                UsernsOp::NETFILTER,
+                UsernsOp::Xtables,
+                UsernsOp::FsHostOnly,
+                UsernsOp::cgroup_v1()
+            ],
+            "netfilter over both channels, host-only filesystems, cgroup v1 (D21)"
+        );
+        let fs = parse_policy(
+            "[cut]\nuserns_inside = [\"fs-host-only\", \"fs-cgroup\", \"fs-overlay\"]\n",
+        )
+        .unwrap()
+        .cut
+        .unwrap();
+        assert_eq!(
+            inside_fs(&fs.userns_inside),
+            (true, vec!["cgroup", "overlay"])
+        );
+        let names: Vec<String> = fs.userns_inside.iter().map(UsernsOp::name).collect();
+        assert_eq!(names, ["fs-host-only", "fs-cgroup", "fs-overlay"]);
+        assert_eq!(UsernsOp::cgroup_v1().describe(), "mounting cgroup (v1)");
+        assert_eq!(UsernsOp::FsHostOnly.hook(), Hook::FsContextParseParam);
+        for bad in ["fs-", "fs-a/b", "fs-has space"] {
+            assert!(UsernsOp::parse(bad).is_err(), "{bad}");
+        }
+        let x = parse_policy("[cut]\nuserns_inside = [\"xtables\"]\n")
+            .unwrap()
+            .cut
+            .unwrap();
+        assert_eq!(x.userns_inside, vec![UsernsOp::Xtables]);
+        assert_eq!(UsernsOp::Xtables.name(), "xtables");
+        assert_eq!(inside_sockets(&x.userns_inside), vec![]);
+        assert_eq!(inside_sockopts(&x.userns_inside).len(), 8);
+        assert!(inside_sockopts(&x.userns_inside).contains(&(0, 64)));
+        assert!(inside_sockopts(&x.userns_inside).contains(&(41, 64)));
+        assert_eq!(sockopt_name(0, 128), "EBT_SO_SET_ENTRIES");
+        assert_eq!(sockopt_name(0, 1), "level 0 option 1");
         assert!(
             parse_policy("[cut]\n")
                 .unwrap()
@@ -607,6 +816,29 @@ mod tests {
                 .is_empty(),
             "nothing is cut inside user namespaces unless the policy says so"
         );
+    }
+
+    #[test]
+    fn mount_rules_name_the_filesystem_with_fs() {
+        let specs = parse(
+            "[[allow]]\nhook = \"fs_context_parse_param\"\nfs = \"overlay\"\n\
+             exe = \"/usr/bin/podman\"\nunit = \"podman.service\"\n",
+        )
+        .unwrap();
+        assert_eq!(specs[0].module.as_deref(), Some("overlay"));
+        let text = render_spec(&specs[0]).unwrap();
+        assert!(
+            text.contains("fs = \"overlay\"") && !text.contains("module"),
+            "{text}"
+        );
+        assert_eq!(parse(&text).unwrap(), specs);
+        for bad in [
+            "[[allow]]\nhook = \"fs_context_parse_param\"\nmodule = \"overlay\"\neuid = 0\n",
+            "[[allow]]\nhook = \"kernel_module_request\"\nfs = \"overlay\"\neuid = 0\n",
+            "[[allow]]\nhook = \"fs_context_parse_param\"\nfs = \"a b\"\neuid = 0\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -627,7 +859,7 @@ mod tests {
             userns: true,
             userns_inside: vec![
                 UsernsOp::NETFILTER,
-                UsernsOp {
+                UsernsOp::Socket {
                     family: 17,
                     protocol: None,
                 },

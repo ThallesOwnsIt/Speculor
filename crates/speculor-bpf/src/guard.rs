@@ -54,15 +54,22 @@ pub enum Hook {
     KernelReadFile,
     /// Execs started by the kernel's usermode helper (ADR 0005, executor).
     BprmCheck,
+    /// Socket options: x_tables configuration in a network namespace owned
+    /// by a user namespace (ADR 0006).
+    SocketSetsockopt,
+    /// Mount parameters, for a mount set up from a user namespace (ADR 0006).
+    FsContextParseParam,
 }
 
 impl Hook {
-    pub const ALL: [Hook; 5] = [
+    pub const ALL: [Hook; 7] = [
         Hook::SocketCreate,
         Hook::UsernsCreate,
         Hook::KernelModuleRequest,
         Hook::KernelReadFile,
         Hook::BprmCheck,
+        Hook::SocketSetsockopt,
+        Hook::FsContextParseParam,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,6 +79,8 @@ impl Hook {
             Hook::KernelModuleRequest => "kernel_module_request",
             Hook::KernelReadFile => "kernel_read_file",
             Hook::BprmCheck => "bprm_check_security",
+            Hook::SocketSetsockopt => "socket_setsockopt",
+            Hook::FsContextParseParam => "fs_context_parse_param",
         }
     }
 
@@ -79,7 +88,11 @@ impl Hook {
     pub fn takes_allow_rules(self) -> bool {
         matches!(
             self,
-            Hook::SocketCreate | Hook::UsernsCreate | Hook::KernelModuleRequest
+            Hook::SocketCreate
+                | Hook::UsernsCreate
+                | Hook::KernelModuleRequest
+                | Hook::SocketSetsockopt
+                | Hook::FsContextParseParam
         )
     }
 
@@ -90,6 +103,8 @@ impl Hook {
             Hook::KernelModuleRequest => 3,
             Hook::KernelReadFile => 4,
             Hook::BprmCheck => 5,
+            Hook::SocketSetsockopt => 6,
+            Hook::FsContextParseParam => 7,
         }
     }
 
@@ -110,6 +125,10 @@ impl Hook {
             (Hook::KernelReadFile, Tier::T1b) => "security_kernel_read_file",
             (Hook::BprmCheck, Tier::T1) => "bpf_lsm_bprm_check_security",
             (Hook::BprmCheck, Tier::T1b) => "security_bprm_check",
+            (Hook::SocketSetsockopt, Tier::T1) => "bpf_lsm_socket_setsockopt",
+            (Hook::SocketSetsockopt, Tier::T1b) => "security_socket_setsockopt",
+            (Hook::FsContextParseParam, Tier::T1) => "bpf_lsm_fs_context_parse_param",
+            (Hook::FsContextParseParam, Tier::T1b) => "security_fs_context_parse_param",
         }
     }
 
@@ -173,7 +192,9 @@ pub struct GuardEvent {
     pub allowed: bool,
     pub tgid: u32,
     pub uid: u32,
-    /// `socket_create` only.
+    /// `socket_create`: the address family, type and protocol asked for.
+    /// `socket_setsockopt`: the socket's family, and the option's level in
+    /// `sock_type` and name in `protocol`.
     pub family: i32,
     pub sock_type: i32,
     pub protocol: i32,
@@ -194,7 +215,8 @@ pub struct GuardEvent {
     pub euid: u32,
     /// Process name, for display only: any process can set it.
     pub comm: String,
-    /// `kernel_module_request` only: the requested module name.
+    /// `kernel_module_request`: the requested module name.
+    /// `fs_context_parse_param`: the filesystem type.
     pub module: String,
     /// Executable path the kernel saw (decision events only), relative to
     /// the caller's mount namespace. `None` when it was too deep or a name
@@ -221,15 +243,23 @@ pub const REASON_RISKY: u8 = 1;
 pub const REASON_UNTRUSTED: u8 = 2;
 /// An active shield blocks the module (load stage).
 pub const REASON_BLOCKED: u8 = 4;
-/// `socket_create`: cut only because the caller is inside a user namespace
-/// (ADR 0006).
+/// `socket_create`, `socket_setsockopt`, `fs_context_parse_param`: cut
+/// only because of a user namespace other than the initial one (the
+/// socket's network, the mount's context; ADR 0006).
 pub const REASON_USERNS: u8 = 8;
+/// `fs_context_parse_param`: the filesystem is one only the host can mount
+/// (no `FS_USERNS_MOUNT`), so the mount could never succeed from there.
+pub const REASON_HOSTFS: u8 = 16;
 
 /// In [`Guard::set_userns_inside`]: every protocol of the family
 /// (`USERNS_ANY_PROTOCOL` in `guard.bpf.c`).
 pub const USERNS_ANY_PROTOCOL: i32 = -1;
 /// Entries the `userns_inside` map holds.
 pub const USERNS_INSIDE_MAX: usize = 64;
+/// Entries the `userns_sockopt` map holds.
+pub const USERNS_SOCKOPT_MAX: usize = 32;
+/// Entries the `userns_fs` map holds.
+pub const USERNS_FS_MAX: usize = 32;
 
 /// Origin classes of the request matrix (ADR 0005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -474,6 +504,50 @@ impl GuardEvent {
     }
 }
 
+/// Size of `struct agg_key` in `guard.bpf.c`.
+const AGG_KEY_SIZE: usize = 104;
+
+/// The aggregation key of a decision (`struct agg_key`): operation,
+/// identity and verdict. Equal decisions after the first are counted in the
+/// kernel instead of reported; see [`Guard::drain_aggregates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AggKey([u8; AGG_KEY_SIZE]);
+
+impl GuardEvent {
+    /// The key the kernel counts repeats of this decision under, for the
+    /// hooks that aggregate. `None` for canaries and the other hooks.
+    pub fn agg_key(&self) -> Option<AggKey> {
+        if self.kind != EventKind::Decision
+            || !matches!(
+                self.hook,
+                Hook::SocketCreate
+                    | Hook::UsernsCreate
+                    | Hook::SocketSetsockopt
+                    | Hook::FsContextParseParam
+            )
+        {
+            return None;
+        }
+        let mut k = [0u8; AGG_KEY_SIZE];
+        k[0] = self.hook.code();
+        k[1] = self.action;
+        k[2] = u8::from(self.allowed);
+        k[3] = self.reason;
+        k[4..8].copy_from_slice(&self.euid.to_ne_bytes());
+        k[8..12].copy_from_slice(&self.family.to_ne_bytes());
+        k[12..16].copy_from_slice(&self.sock_type.to_ne_bytes());
+        k[16..20].copy_from_slice(&self.protocol.to_ne_bytes());
+        k[20..24].copy_from_slice(&self.exe_stat_dev.to_ne_bytes());
+        k[24..32].copy_from_slice(&self.exe_ino.to_ne_bytes());
+        k[32..36].copy_from_slice(&self.exe_gen.to_ne_bytes());
+        k[40..48].copy_from_slice(&self.cgroup_id.to_ne_bytes());
+        let name = self.module.as_bytes();
+        let n = name.len().min(MODULE_NAME_LEN - 1);
+        k[48..48 + n].copy_from_slice(&name[..n]);
+        Some(AggKey(k))
+    }
+}
+
 /// Joins path names reported leaf first.
 fn exe_path(depth: u8, flags: u8, names: &[u8]) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
@@ -575,10 +649,27 @@ impl AllowRule {
             Hook::KernelModuleRequest if self.family.is_some() => {
                 return Err("kernel_module_request rules take no address family".into());
             }
+            Hook::FsContextParseParam if self.family.is_some() => {
+                return Err("fs_context_parse_param rules take no address family".into());
+            }
+            Hook::SocketSetsockopt if self.family.is_some() => {
+                return Err(
+                    "socket_setsockopt rules take no address family: they cover the options \
+                     cut inside user namespaces"
+                        .into(),
+                );
+            }
             _ => {}
         }
-        if self.module.is_some() && self.hook != Hook::KernelModuleRequest {
-            return Err("only kernel_module_request rules take a module name".into());
+        if self.module.is_some()
+            && !matches!(
+                self.hook,
+                Hook::KernelModuleRequest | Hook::FsContextParseParam
+            )
+        {
+            return Err("only kernel_module_request rules take a module name, and \
+                 fs_context_parse_param rules a filesystem type"
+                .into());
         }
         if self.protocol.is_some() && self.hook != Hook::SocketCreate {
             return Err("only socket_create rules take a protocol".into());
@@ -790,6 +881,12 @@ impl Guard {
             let b = tier_of(Hook::BprmCheck);
             p.t1_bprm_check.set_autoload(b == Some(Tier::T1));
             p.t1b_bprm_check.set_autoload(b == Some(Tier::T1b));
+            let o = tier_of(Hook::SocketSetsockopt);
+            p.t1_socket_setsockopt.set_autoload(o == Some(Tier::T1));
+            p.t1b_socket_setsockopt.set_autoload(o == Some(Tier::T1b));
+            let f = tier_of(Hook::FsContextParseParam);
+            p.t1_fs_param.set_autoload(f == Some(Tier::T1));
+            p.t1b_fs_param.set_autoload(f == Some(Tier::T1b));
         }
         let skel = open.load()?;
 
@@ -809,6 +906,10 @@ impl Guard {
                 (Hook::KernelReadFile, Tier::T1b) => p.t1b_kernel_read_file.attach_trace(),
                 (Hook::BprmCheck, Tier::T1) => p.t1_bprm_check.attach_lsm(),
                 (Hook::BprmCheck, Tier::T1b) => p.t1b_bprm_check.attach_trace(),
+                (Hook::SocketSetsockopt, Tier::T1) => p.t1_socket_setsockopt.attach_lsm(),
+                (Hook::SocketSetsockopt, Tier::T1b) => p.t1b_socket_setsockopt.attach_trace(),
+                (Hook::FsContextParseParam, Tier::T1) => p.t1_fs_param.attach_lsm(),
+                (Hook::FsContextParseParam, Tier::T1b) => p.t1b_fs_param.attach_trace(),
             }?;
             links.push((hook, tier, link));
         }
@@ -831,6 +932,14 @@ impl Guard {
             skel,
             target_tgid: 0,
         })
+    }
+
+    /// The attached programs' links. Whoever holds a copy of one keeps that
+    /// program attached after this guard is dropped (the systemd fd store
+    /// does, across restarts).
+    pub fn link_fds(&self) -> Vec<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        self.links.iter().map(|(_, _, l)| l.as_fd()).collect()
     }
 
     /// Hooks and tiers currently attached.
@@ -887,6 +996,83 @@ impl Guard {
             .update(&0u32.to_ne_bytes(), &[action as u8], MapFlags::ANY)
     }
 
+    /// Replaces the mount cuts for mounts set up from a user namespace other
+    /// than the initial one (ADR 0006): `host_only` cuts every filesystem
+    /// only the host can mount (no `FS_USERNS_MOUNT`); `types` names more,
+    /// as the kernel calls them (`cgroup` is v1, `overlay`, `fuse`).
+    /// [`Action::None`] cuts nothing.
+    pub fn set_userns_fs(
+        &self,
+        host_only: bool,
+        types: &[&str],
+        action: Action,
+    ) -> libbpf_rs::Result<()> {
+        if types.len() > USERNS_FS_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("more than {USERNS_FS_MAX} filesystem types inside user namespaces"),
+            )
+            .into());
+        }
+        let wanted: Vec<Vec<u8>> = if action == Action::None {
+            Vec::new()
+        } else {
+            types
+                .iter()
+                .map(|t| module_key(t).map(|k| k.to_vec()))
+                .collect::<io::Result<_>>()?
+        };
+        let map = &self.skel.maps.userns_fs;
+        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
+        for k in &wanted {
+            map.update(k, &[action as u8], MapFlags::ANY)?;
+        }
+        for k in stale {
+            map.delete(&k)?;
+        }
+        let mut cfg = [0u8; 8];
+        if host_only {
+            cfg[0] = action as u8;
+        }
+        self.skel
+            .maps
+            .fs_cfg
+            .update(&0u32.to_ne_bytes(), &cfg, MapFlags::ANY)
+    }
+
+    /// Replaces the socket options, `(level, option name)`, cut on sockets of
+    /// a network namespace owned by a user namespace other than the initial
+    /// one (ADR 0006). An empty list, or [`Action::None`], cuts nothing.
+    pub fn set_userns_sockopt(&self, opts: &[(i32, i32)], action: Action) -> libbpf_rs::Result<()> {
+        if opts.len() > USERNS_SOCKOPT_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("more than {USERNS_SOCKOPT_MAX} socket options inside user namespaces"),
+            )
+            .into());
+        }
+        let wanted: Vec<Vec<u8>> = if action == Action::None {
+            Vec::new()
+        } else {
+            opts.iter()
+                .map(|(level, name)| {
+                    let mut k = level.to_ne_bytes().to_vec();
+                    k.extend_from_slice(&name.to_ne_bytes());
+                    k
+                })
+                .collect()
+        };
+        let map = &self.skel.maps.userns_sockopt;
+        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
+        for k in &wanted {
+            map.update(k, &[action as u8], MapFlags::ANY)?;
+        }
+        for k in stale {
+            map.delete(&k)?;
+        }
+        Ok(())
+    }
+
     /// Replaces the socket operations cut for callers inside a user
     /// namespace (ADR 0006): `(family, protocol)`, `None` for every protocol
     /// of the family. Callers in the initial user namespace are not affected.
@@ -920,9 +1106,23 @@ impl Guard {
         } else {
             keys
         };
+        // Entries are added before their family is flagged and removed after
+        // it is cleared: a flagged family always has its entries.
+        let families: Vec<u32> = if action == Action::None {
+            Vec::new()
+        } else {
+            ops.iter().map(|(f, _)| *f).collect()
+        };
         let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
         for k in &wanted {
             map.update(k, &[action as u8], MapFlags::ANY)?;
+        }
+        for f in 0..MAX_FAMILY {
+            let on = u8::from(families.contains(&f));
+            self.skel
+                .maps
+                .userns_families
+                .update(&f.to_ne_bytes(), &[on], MapFlags::ANY)?;
         }
         for k in stale {
             map.delete(&k)?;
@@ -1051,6 +1251,48 @@ impl Guard {
         replace_set(&self.skel.maps.blocked_modules, keys)
     }
 
+    /// Counts repeated decisions in the kernel instead of reporting each
+    /// (socket_create, userns_create, socket_setsockopt,
+    /// fs_context_parse_param): the first of each kind since the last
+    /// [`Guard::drain_aggregates`] is reported, the rest counted. Off by
+    /// default, so labs see one event per operation.
+    pub fn set_aggregation(&self, on: bool) -> libbpf_rs::Result<()> {
+        self.skel
+            .maps
+            .agg_on
+            .update(&0u32.to_ne_bytes(), &[u8::from(on)], MapFlags::ANY)
+    }
+
+    /// Empties the aggregation map and returns how many times each decision
+    /// repeated since it was reported (only those that did). The next
+    /// occurrence of each is reported again.
+    pub fn drain_aggregates(&self) -> libbpf_rs::Result<Vec<(AggKey, u64)>> {
+        let map = &self.skel.maps.agg;
+        let mut out = Vec::new();
+        for key in map.keys().collect::<Vec<_>>() {
+            let count = map
+                .lookup(&key, MapFlags::ANY)?
+                .map(|v| {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&v[..8]);
+                    u64::from_ne_bytes(b)
+                })
+                .unwrap_or(0);
+            match map.delete(&key) {
+                Ok(()) => {}
+                // Evicted by the LRU meanwhile.
+                Err(e) if e.kind() == libbpf_rs::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if count > 0
+                && let Ok(k) = <[u8; AGG_KEY_SIZE]>::try_from(key.as_slice())
+            {
+                out.push((AggKey(k), count));
+            }
+        }
+        Ok(out)
+    }
+
     /// Waits up to `timeout` and returns every event received, including any
     /// set aside during self-tests. A signal that cuts the wait short (an
     /// operator's control signal, Ctrl-C) is not an error: the events so far
@@ -1133,17 +1375,13 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
         Hook::SocketCreate => std::net::UdpSocket::bind(("127.0.0.1", 0))
             .map(drop)
             .map_err(|e| format!("cannot create a UDP socket: {e}")),
-        Hook::KernelModuleRequest => {
-            // The kernel requests `net-pf-19` before failing with
-            // EAFNOSUPPORT; modprobe finds nothing and nothing is loaded.
-            match socket2::Socket::new(socket2::Domain::from(AF_ECONET), socket2::Type::DGRAM, None)
-            {
-                Err(_) => Ok(()),
-                Ok(_) => {
-                    Err("an AF_ECONET socket was created; cannot exercise module requests".into())
-                }
-            }
-        }
+        Hook::FsContextParseParam => fsconfig_without_mount(),
+        // setsockopt(SOL_IP, IP_TTL): an IP-level option, which is what the
+        // program looks at, and harmless.
+        Hook::SocketSetsockopt => std::net::UdpSocket::bind(("127.0.0.1", 0))
+            .and_then(|s| s.set_ttl(64))
+            .map_err(|e| format!("cannot set IP_TTL on a UDP socket: {e}")),
+        Hook::KernelModuleRequest => fsopen_missing_filesystem(),
         Hook::KernelReadFile => finit_module_not_a_module(),
         Hook::BprmCheck => {
             // A child that execs `true`: the hook sees the exec before the
@@ -1177,6 +1415,60 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Asks for a filesystem type that does not exist: the kernel requests the
+/// module `fs-speculorcanary` before failing; modprobe finds nothing and
+/// nothing is loaded. Unlike a socket of a removed family, no socket rule
+/// can stop it first, so the test still works while another Speculor (an
+/// earlier process being replaced, or learning beside enforcing) cuts rare
+/// families; a request by root is privileged in the matrix and never cut.
+#[allow(unsafe_code)]
+fn fsopen_missing_filesystem() -> Result<(), String> {
+    // SAFETY: fsopen takes a C string and flags; the result is checked.
+    let fd = unsafe { libc::syscall(libc::SYS_fsopen, c"speculorcanary".as_ptr(), 0) };
+    if fd >= 0 {
+        // SAFETY: fd is ours and closed once.
+        unsafe { libc::close(fd as libc::c_int) };
+        return Err(
+            "a filesystem called speculorcanary exists; cannot exercise module requests".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Opens a tmpfs mount context and sets one parameter, then closes it
+/// without creating anything: the parameter passes through the hook and
+/// nothing is mounted. Needs CAP_SYS_ADMIN (the agent runs as root).
+#[allow(unsafe_code)]
+fn fsconfig_without_mount() -> Result<(), String> {
+    const FSCONFIG_SET_STRING: libc::c_long = 1;
+    // SAFETY: fsopen takes a C string and flags; the result is checked.
+    let fd = unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), 0) };
+    if fd < 0 {
+        return Err(format!(
+            "fsopen(tmpfs): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fd is the context just opened; key and value are C strings.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            fd,
+            FSCONFIG_SET_STRING,
+            c"size".as_ptr(),
+            c"1M".as_ptr(),
+            0,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: fd is ours and closed once.
+    unsafe { libc::close(fd as libc::c_int) };
+    if rc != 0 {
+        return Err(format!("fsconfig(tmpfs, size): {err}"));
+    }
+    Ok(())
 }
 
 /// Asks the kernel to load a small file that is not a module: the
@@ -1630,6 +1922,18 @@ mod tests {
             ..rule(Hook::SocketCreate)
         };
         assert!(socket_protocol.validate().is_ok());
+        let xtables = AllowRule {
+            euid: Some(1000),
+            ..rule(Hook::SocketSetsockopt)
+        };
+        assert!(xtables.validate().is_ok());
+        let xtables_with_family = AllowRule {
+            family: Some(2),
+            ..xtables.clone()
+        };
+        assert!(xtables_with_family.validate().is_err());
+        assert_eq!(Hook::from_code(6), Some(Hook::SocketSetsockopt));
+        assert_eq!(xtables.op_key()[0], 6);
     }
 
     #[test]
@@ -1725,6 +2029,30 @@ mod tests {
             allow_sets(&[any_protocol, one_protocol]).unwrap().len(),
             2,
             "protocol 0 is a protocol, not 'any'"
+        );
+    }
+
+    #[test]
+    fn aggregation_keys_mirror_the_bpf_struct() {
+        let mut d = sample(1, 7, 2);
+        d[56..112].fill(0);
+        d[56..60].copy_from_slice(b"ext4");
+        d[475] = REASON_USERNS | REASON_HOSTFS;
+        let e = GuardEvent::parse(&d).unwrap();
+        let k = e.agg_key().unwrap().0;
+        assert_eq!(k.len(), 104, "sizeof(struct agg_key)");
+        assert_eq!(k[0], 7, "hook code");
+        assert_eq!(k[1], Action::Deny as u8);
+        assert_eq!(k[3], REASON_USERNS | REASON_HOSTFS);
+        assert_eq!(&k[24..32], &e.exe_ino.to_ne_bytes());
+        assert_eq!(&k[48..52], b"ext4");
+        assert!(k[52..].iter().all(|&b| b == 0));
+        let canary = GuardEvent::parse(&sample(2, 7, 2)).unwrap();
+        assert!(canary.agg_key().is_none(), "canaries are never aggregated");
+        let kmod = GuardEvent::parse(&sample(1, 3, 2)).unwrap();
+        assert!(
+            kmod.agg_key().is_none(),
+            "module requests are always reported"
         );
     }
 
