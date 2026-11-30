@@ -5,7 +5,7 @@
 [Português](ARCHITECTURE.pt-BR.md)
 
 Speculor finds out which parts of the kernel a server uses and cuts the rest.
-A cut is a BPF program on a kernel security hook (LSM) that returns "operation
+A cut is a BPF program on a kernel security hook (LSM: a point where the kernel asks whether an operation is allowed) that returns "operation
 not permitted" for an operation the server never needed. Nothing in the kernel
 is patched, no kernel module is loaded, and no reboot is needed.
 
@@ -75,7 +75,7 @@ Decision lines name surfaces, never CVEs.
 | `socket_setsockopt` | iptables (x_tables) options on a network a user namespace owns; TCP upper-layer protocols (kTLS, ESP over TCP, SMC) for programs that do not use them |
 | `fs_context_parse_param` | Mounts set up from a user namespace: filesystems only the host can mount, cgroup v1, and overlay where it is not used |
 | `netlink_send` | Traffic control configuration (qdiscs, classes, filters, actions) on a network a user namespace owns |
-| `file_ioctl` | Setting a terminal's line discipline (`TIOCSETD`); also on the 32-bit ioctl hook where the kernel has one |
+| `file_ioctl` | Turning a terminal into a network link by setting its line discipline (`TIOCSETD`: PPP, SLIP, HDLC and others); also on the 32-bit ioctl hook where the kernel has one |
 
 The cuts inside user namespaces test the network the socket belongs to, not
 the caller, so a socket handed out of a namespace is still caught. Root inside

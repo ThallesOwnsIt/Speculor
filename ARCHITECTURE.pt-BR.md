@@ -5,7 +5,7 @@
 [English](ARCHITECTURE.md)
 
 O speculor descobre quais partes do kernel um servidor usa e corta o resto.
-Um corte é um programa BPF num hook de segurança do kernel (LSM) que devolve
+Um corte é um programa BPF num hook de segurança do kernel (LSM: um ponto em que o kernel pergunta se uma operação é permitida) que devolve
 "operação não permitida" para uma operação de que o servidor nunca precisou.
 Nada no kernel é corrigido, nenhum módulo de kernel é carregado e não é
 preciso reboot.
@@ -77,7 +77,7 @@ As linhas de decisão nomeiam superfícies, nunca CVEs.
 | `socket_setsockopt` | Opções do iptables (x_tables) numa rede de um user namespace; protocolos de camada superior do TCP (kTLS, ESP sobre TCP, SMC) para programas que não os usam |
 | `fs_context_parse_param` | Montagens feitas de dentro de um user namespace: sistemas de arquivos que só o host monta, cgroup v1 e overlay onde não é usado |
 | `netlink_send` | Configuração de controle de tráfego (qdiscs, classes, filtros, ações) numa rede de um user namespace |
-| `file_ioctl` | Trocar a disciplina de linha de um terminal (`TIOCSETD`); também no hook de ioctl de 32 bits, onde o kernel tem um |
+| `file_ioctl` | Transformar um terminal num link de rede trocando a disciplina de linha dele (`TIOCSETD`: PPP, SLIP, HDLC e outras); também no hook de ioctl de 32 bits, onde o kernel tem um |
 
 Os cortes dentro de user namespaces testam a rede a que o socket pertence,
 não quem chama. Assim, um socket entregue para fora do namespace continua
