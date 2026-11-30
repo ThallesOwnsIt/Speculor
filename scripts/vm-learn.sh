@@ -35,14 +35,14 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   # Activity while learning.
   $nobody "$w/me/app" --child-alg          # what + who
   $nobody "$w/me/app" --child-userns       # what + who (6.1+)
-  # nf_tables configuration inside a user namespace (ADR 0006): learned with
+  # nf_tables configuration inside a user namespace: learned with
   # its protocol, proposed disabled (the user could inject into the program).
   $nobody "$w/me/app" --child-userns-socket 16 3 12
   $nobody "$w/me/app" --child-userns-xtables      # x_tables, same cut (setsockopt)
   in_svc "$w/me/app" --child-alg           # what + where
   $nobody "$w/mt/app" --child-alg          # tmpfs: coarse, disabled
   $nobody "$w/me/app" --child-socket 19    # AF_ECONET + module net-pf-19
-  # ADR 0005, origin H: an unprivileged AF_ALG bind to a template that is
+  # Handoff: an unprivileged AF_ALG bind to a template that is
   # not loaded makes a kernel thread (cryptomgr_probe) request the module.
   # Some kernels restrict which algorithms unprivileged binds may use, so
   # try templates until one binds.
@@ -62,7 +62,7 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   kill -INT "$learner"; wait "$learner"
   echo "== learn summary"; cat "$w/learn.txt"
   echo "== candidates"; cat "$w/learned.toml"
-  echo "== origin checks (ADR 0005)"
+  echo "== origin checks"
   grep -q 'through ' "$w/learn.txt" && echo "  PASS  call chains captured" || echo "  FAIL  call chains captured"
   if [[ -n "$alg" ]]; then
     grep -q 'kernel thread running cryptomgr_probe' "$w/learn.txt" \
@@ -103,7 +103,7 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   expect allow in_svc "$w/me/app" --child-alg
   expect deny $nobody "$w/mt/app" --child-alg
   expect deny $nobody "$w/me/other" --child-alg
-  # P9 (ADR 0006): a user namespace was created while learning, so creating
+  # A user namespace was created while learning, so creating
   # them stays open, and nf_tables configuration is cut inside them.
   if grep -q '^userns = false' "$w/learned.toml" \
      && grep -q '^userns_inside = \["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup", "fs-overlay"\]' "$w/learned.toml"; then

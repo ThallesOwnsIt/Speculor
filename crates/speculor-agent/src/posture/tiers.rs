@@ -1,4 +1,4 @@
-//! Which enforcement tiers (ADR 0003) this host can use.
+//! Which enforcement tiers this host can use.
 //!
 //! This is static detection from kernel version, build config and runtime
 //! state. The engine will confirm each tier with real BPF feature probes

@@ -1,4 +1,4 @@
-//! Allowlist policy (ADR 0004): rules written with paths, units and users,
+//! Allowlist policy: rules written with paths, units and users,
 //! resolved to the facts the kernel compares, and kept current.
 //!
 //! An [`AllowSpec`] names an executable by path and a service by unit or

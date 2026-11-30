@@ -1,4 +1,4 @@
-//! Attack surfaces ranked by risk without reference to CVEs (ADR 0008):
+//! Attack surfaces ranked by risk without reference to CVEs:
 //! who on this host can reach each surface of the catalogue
 //! (`data/surfaces.toml`), and how often its code broke under the kernel's
 //! continuous fuzzer, syzbot (`data/syzbot.toml`, a dated snapshot written

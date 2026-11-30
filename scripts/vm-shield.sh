@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shields end to end (ADR 0010, D25, D26), as root inside a virtme-ng VM,
+# Shields end to end, as root inside a virtme-ng VM,
 # with bundles signed by a development root (never shipped): import; a
 # shield for a kernel that is already fixed stays off; one that proves
 # itself in audit enforces by itself; one that would have denied something
@@ -152,7 +152,7 @@ EOF
   expect allow $nobody me/other --child-alg
   kill -TERM "$sp"; wait "$sp"
 
-  echo "== narrow cut plus fallback, with an allow hint (the Copy Fail shape, D29)"
+  echo "== narrow cut plus fallback, with an allow hint (the Copy Fail shape)"
   rmmod algif_aead 2>/dev/null || true
   if grep -q '^algif_aead ' /proc/modules || grep -q '/algif_aead.ko' "/lib/modules/$(uname -r)/modules.builtin" 2>/dev/null; then
     echo "  SKIP  algif_aead is built into this kernel: the fallback is always on here"
@@ -211,7 +211,7 @@ EOF
     kill -TERM "$sp"; wait "$sp"
   fi
 
-  echo "== a class shield brings a newer default cut to an older policy (D30)"
+  echo "== a class shield brings a newer default cut to an older policy"
   # A policy learned before net-sched was a default.
   cat > old-policy.toml <<EOF
 [cut]

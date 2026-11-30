@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The publisher's flow for the signed shield feed (D25), end to end, with
+# The publisher's flow for the signed shield feed, end to end, with
 # file keys and one key behind an external signer (how a hardware token is
 # used): first root, feed and timestamp; a root rotation that moves the
 # shields role to a new key, signed by the old root and co-signed by the new

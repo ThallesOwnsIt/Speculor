@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Publishes shields with the production keys made by scripts/root-ceremony.sh
-# (ADR 0010, D27): the keys stay encrypted; gpg decrypts each into a pipe
-# only while it signs. Only shields approved in review (D10) go in.
+# Publishes shields with the production keys made by scripts/root-ceremony.sh:
+# the keys stay encrypted; gpg decrypts each into a pipe
+# only while it signs. Only shields approved in review go in.
 #
 #   scripts/shield-publish.sh feed DIR        # a new feed from the shield files in DIR
 #                                             # (withdrawals: --withdraw NAME=reason, repeatable),
@@ -10,7 +10,7 @@
 #
 # Options: --keys DIR (default ~/.speculor-publish), --bundle DIR (default
 # KEYS/bundle), --timestamp-days N (default 30: bundles go to hosts by hand
-# in the MVP, D25g), --feed-days N (default 90).
+# in the MVP), --feed-days N (default 90).
 # Each run asks for the PUBLICATION passphrase once per signature.
 set -euo pipefail
 cd "$(dirname "$0")/.."

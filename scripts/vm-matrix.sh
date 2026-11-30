@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ADR 0005 lab: request matrix, load stage and executor stage, as root
+# Module autoload lab: request matrix, load stage and executor stage, as root
 # inside a virtme-ng VM. Never run the guest part on a real host: it applies
 # rules to every process and repoints kernel.modprobe for a moment.
 #

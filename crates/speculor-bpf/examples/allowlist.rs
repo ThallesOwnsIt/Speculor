@@ -1,4 +1,4 @@
-//! Lab check for allow rules (ADR 0004). Run as root, inside a VM.
+//! Lab check for allow rules. Run as root, inside a VM.
 //!
 //! The binary copies itself twice onto an eligible filesystem (same content,
 //! two inodes), denies AF_ALG sockets and user namespaces for its own
@@ -331,7 +331,7 @@ fn child_userns_xtables(level: i32, option: i32) -> ExitCode {
     child_xtables(level, option)
 }
 
-/// The way around a check on the caller's credentials (ADR 0006): a child
+/// The way around a check on the caller's credentials: a child
 /// enters new user and network namespaces, creates a socket there and hands
 /// it to this process, still in the initial user namespace, which as the
 /// namespace's owner holds every capability in it and configures x_tables
@@ -855,7 +855,7 @@ fn run(work: &Path) -> ExitCode {
         "rule with the executable alone is refused",
         exe_only
             .as_ref()
-            .is_err_and(|e| e.to_string().contains("ADR 0004")),
+            .is_err_and(|e| e.to_string().contains("launched and injected by anyone")),
         &exe_only.err().map(|e| e.to_string()).unwrap_or_default(),
     );
 

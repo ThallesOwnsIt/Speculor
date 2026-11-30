@@ -432,7 +432,7 @@ fn modprobe(module: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Load stage (ADR 0005): integrity gate and shield blocks.
+/// Load stage: integrity gate and shield blocks.
 fn modload_checks(guard: &mut Guard, c: &mut Checks) {
     // A file in the temp directory is outside the module tree (and is not a
     // module, so the kernel refuses it anyway): only the gate's verdict
@@ -576,7 +576,7 @@ fn identity_check(c: &mut Checks, e: &GuardEvent) {
             if user_dev != meta.dev() {
                 detail.push_str(
                     "\n    device differs: the filesystem reports a per-subvolume device to stat \
-                     (btrfs), so (device, inode) is not a safe identity here; see ADR 0003",
+                     (btrfs), so (device, inode) is not a safe identity here",
                 );
             }
             c.check(

@@ -14,7 +14,7 @@ The probe is a command that exits 1 when the cut denies it, 0 when not.
 FAKE_SYSTEMD_SCENARIO=canary runs `speculor daemon` instead, with its
 periodic self-test made to fail (debug builds only): the daemon must exit
 with status 3, the cut must hold while no process runs, and the restarted
-daemon must take over without a gap (D24, scripts/vm-daemon.sh).
+daemon must take over without a gap (scripts/vm-daemon.sh).
 """
 
 import os

@@ -1,5 +1,5 @@
 //! `speculor posture`: a read-only report of what an attacker can reach on this
-//! host and which enforcement tiers (ADR 0003) it supports.
+//! host and which enforcement tiers it supports.
 //!
 //! It needs no BPF and changes nothing, so it is safe to run anywhere. Run as
 //! root for complete results: other users' processes are otherwise invisible.
@@ -32,7 +32,7 @@ pub struct Report {
     pub host: Host,
     pub enforcement: Enforcement,
     pub findings: Vec<Finding>,
-    /// Attack surfaces ranked by reach and fuzzing bugs (ADR 0008).
+    /// Attack surfaces ranked by reach and fuzzing bugs.
     pub surfaces: risk::RiskReport,
     pub exposed_services: Vec<Listener>,
     pub limitations: Vec<String>,

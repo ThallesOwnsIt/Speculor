@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the .deb (scripts/build-deb.sh) in an Ubuntu 22.04 VM, the oldest
-# distribution it installs on (D31). No root needed on this machine: qemu
+# distribution it installs on. No root needed on this machine: qemu
 # with KVM, the official cloud image (its signature checked), cloud-init
 # fed over HTTP on the loopback, ssh into the VM.
 #

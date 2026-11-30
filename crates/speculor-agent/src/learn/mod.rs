@@ -1,4 +1,4 @@
-//! Learning mode (D14, ADR 0004): audit every operation a shield could cut,
+//! Learning mode: audit every operation a shield could cut,
 //! record who performs each one, and propose allow rules for review.
 //!
 //! Nothing is denied while learning, and nothing learned is enforced: the
@@ -44,7 +44,7 @@ const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 pub struct Operation {
     pub hook: Hook,
     pub family: Option<u32>,
-    /// `socket_create` inside a user namespace (ADR 0006): the protocol,
+    /// `socket_create` inside a user namespace: the protocol,
     /// which those cuts name.
     pub protocol: Option<i32>,
     pub module: Option<String>,
@@ -200,15 +200,15 @@ impl RawWho {
 }
 
 /// Kernel functions that run work a user's request set in motion: a kernel
-/// thread running one of them may act for an unprivileged user (ADR 0005,
-/// origin class H). Until the handoff is correlated, such requests are
+/// thread running one of them may act for an unprivileged user (a
+/// handoff). Until the handoff is correlated, such requests are
 /// treated like unattributed ones, never as trusted internal work.
 pub const HANDOFF_FUNCTIONS: &[&str] = &[
     // Crypto template probes: an unprivileged AF_ALG bind can start one.
     "cryptomgr_probe",
 ];
 
-/// Origin of an operation (ADR 0005).
+/// Origin of an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OriginClass {
     /// A user process, in its own context: the identity is exact.
@@ -475,7 +475,7 @@ impl Learner {
     }
 
     /// Whether an overlay was mounted inside a user namespace (rootless
-    /// containers): learning then leaves overlay open (D21).
+    /// containers): learning then leaves overlay open.
     pub fn overlay_in_userns_seen(&self) -> bool {
         self.observations().iter().any(|o| {
             o.op.hook == Hook::FsContextParseParam && o.op.module.as_deref() == Some("overlay")
@@ -513,8 +513,8 @@ impl Learner {
         v
     }
 
-    /// Whether anything created a user namespace during the session. P9
-    /// (ADR 0006) cuts creation only where nothing did.
+    /// Whether anything created a user namespace during the session. The
+    /// default cuts creation only where nothing did.
     pub fn userns_creation_seen(&self) -> bool {
         self.prior
             .iter()
@@ -594,7 +594,7 @@ impl Learner {
             let privilege_note =
                 (kmod && o.origin == OriginClass::User { privileged: true }).then(|| {
                     "requester holds CAP_SYS_MODULE: it could load the module itself, so autoload \
-                 gives it nothing (ADR 0005)"
+                 gives it nothing"
                         .to_string()
                 });
             let chain_note = (kmod && !o.call_chain.is_empty())
@@ -640,8 +640,8 @@ pub fn stage_verdict(reason: u8) -> &'static str {
     }
 }
 
-/// A module request made by a kernel thread. Allow rules (ADR 0004) cannot
-/// express these; they feed the request matrix of ADR 0005.
+/// A module request made by a kernel thread. Allow rules cannot
+/// express these; they feed the module autoload request matrix.
 #[derive(Debug, Clone)]
 pub struct KernelRequest {
     pub op: Operation,
@@ -684,8 +684,8 @@ impl Learner {
 }
 
 impl Learner {
-    /// Module loads and usermode-helper execs (ADR 0005 load and executor
-    /// stages), for review.
+    /// Module loads and usermode-helper execs (the load and executor
+    /// stages of module autoload), for review.
     pub fn stage_observations(&self) -> Vec<&Observation> {
         self.observations()
             .into_iter()
@@ -736,10 +736,7 @@ fn exe_for(o: &Observation) -> (Option<PathBuf>, Option<String>) {
             ),
             Err(KeyError::Untrusted(why)) => (
                 None,
-                Some(format!(
-                    "{} cannot be named: {why} (ADR 0004)",
-                    path.display()
-                )),
+                Some(format!("{} cannot be named: {why}", path.display())),
             ),
             Err(e) => (None, Some(format!("{}: {e}", path.display()))),
         },
@@ -760,7 +757,7 @@ fn exe_for(o: &Observation) -> (Option<PathBuf>, Option<String>) {
         (None, path) => (
             None,
             Some(format!(
-                "{} is on {}, where executables cannot be identified (ADR 0004)",
+                "{} is on {}, where executables cannot be identified",
                 path.as_ref()
                     .map_or_else(|| "the executable".to_string(), |p| p.display().to_string()),
                 identity::fs_name(o.fs_magic)
@@ -809,7 +806,7 @@ pub enum Strength {
     /// This executable in this service.
     ExeService,
     /// This executable for this user: reopens the operation for that user
-    /// through that program (ADR 0004).
+    /// through that program.
     ExeUser,
     /// Any program in this service.
     Service,
@@ -857,18 +854,18 @@ impl Candidate {
                 "Disabled: creating user namespaces stays open on this host (userns = false),\n\
                  so this rule changes nothing. To cut creation and allow only this program,\n\
                  set userns = true and uncomment it. An executable-and-user rule reopens\n\
-                 creation for that user through that program (ADR 0004).",
+                 creation for that user through that program.",
             );
         }
         if Operation::of_spec(&self.spec).in_userns && self.strength == Strength::ExeUser {
-            // ADR 0006: the user this rule names can start the program and
+            // The user this rule names can start the program and
             // inject code into it (LD_PRELOAD, ptrace), and would then reach
             // the operation the cut exists to keep from that same user.
             return Some(
                 "Disabled: this cut exists to keep unprivileged users away from the operation,\n\
                  and the user this rule names can start the program and inject code into it.\n\
                  Prefer running the program as a service (an executable-and-service rule).\n\
-                 Uncomment only after review (ADR 0006).",
+                 Uncomment only after review.",
             );
         }
         None
@@ -933,7 +930,7 @@ impl Session {
 }
 
 /// What learning audits inside user namespaces: the defaults, and overlay,
-/// which the learned policy cuts only where nobody mounted one (D21).
+/// which the learned policy cuts only where nobody mounted one.
 pub fn audited_inside() -> Vec<crate::policy::UsernsOp> {
     let mut v = crate::policy::default_userns_inside();
     v.push(crate::policy::UsernsOp::overlay());
@@ -946,8 +943,8 @@ fn audit<T>(ops: Vec<T>) -> Vec<(T, Action)> {
 }
 
 /// Sets every operation a shield could cut to audit: the rare families,
-/// TCP upper-layer protocols, and inside user namespaces the operations P9
-/// cuts there by default.
+/// TCP upper-layer protocols, and inside user namespaces the operations the
+/// default cuts there.
 pub fn audit_everything(g: &Guard) -> Result<(), String> {
     for (hook, _) in g.plan() {
         let set = match hook {
@@ -993,7 +990,7 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
 }
 
 /// One learning session over a guard that is already auditing: what
-/// `learn` runs alone and the daemon runs beside enforcement (D23). It
+/// `learn` runs alone and the daemon runs beside enforcement. It
 /// continues the learning recorded in `state` and writes the candidates
 /// and the state every [`SNAPSHOT_EVERY`].
 pub struct LearnSession {

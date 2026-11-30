@@ -1,4 +1,4 @@
-//! `speculor-sign`: the publisher's tool for the signed feed (D25). It never
+//! `speculor-sign`: the publisher's tool for the signed feed. It never
 //! runs on hosts.
 //!
 //! Keys in files are for development and tests. For the real roles, whose

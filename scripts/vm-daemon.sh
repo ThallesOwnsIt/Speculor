@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The daemon (D23, D24), as root inside a virtme-ng VM: learning only
+# The daemon, as root inside a virtme-ng VM: learning only
 # without a policy; the control socket (status, ctl, root only); reloading
 # a policy, which then cuts while learning goes on (denials never become
 # candidates); relax and restore; structured entries for the journal and

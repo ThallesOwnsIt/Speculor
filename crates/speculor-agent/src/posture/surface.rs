@@ -132,7 +132,7 @@ fn reboot_pending(cx: &Context<'_>) -> Finding {
         why: "Fixes shipped in a kernel update do nothing until the host boots into it. The running kernel keeps every flaw the update fixed.",
         mitigations: &[
             "Reboot into the installed kernel when possible: that is the real fix",
-            "Until then, shields for the flaws fixed in the newer kernel stay active (lifecycle, M3)",
+            "Until then, shields for the flaws fixed in the newer kernel stay active (lifecycle)",
         ],
     };
     let mut evidence = Vec::new();

@@ -1,5 +1,5 @@
-//! Shields (M3): the signed feed that carries them to hosts, and how a
-//! host decides to trust it (D25).
+//! Shields: the signed feed that carries them to hosts, and how a
+//! host decides to trust it.
 //!
 //! Three roles, each with its own keys, TUF-style:
 //!

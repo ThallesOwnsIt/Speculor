@@ -1,4 +1,4 @@
-//! Executable identity for allowlists (ADR 0004).
+//! Executable identity for allowlists.
 //!
 //! Key = (device as `stat(2)` reports it, inode, inode generation). The
 //! device must be the one `stat` shows, not the superblock's: on btrfs, inode
@@ -115,7 +115,7 @@ pub fn key_of(path: &Path) -> Result<ExeKey, KeyError> {
 /// by nobody else. A root-owned sticky directory such as `/tmp` is accepted,
 /// because the sticky bit stops other users from replacing entries they do
 /// not own. This is how allowlisted paths are resolved, including after a
-/// package upgrade writes a new inode (ADR 0004).
+/// package upgrade writes a new inode.
 pub fn resolve_trusted(path: &Path) -> Result<ExeKey, KeyError> {
     let canonical = std::fs::canonicalize(path)?;
     let file = File::open(&canonical)?;
@@ -162,7 +162,7 @@ pub fn cgroup_id(dir: &Path) -> io::Result<u64> {
     Ok(std::fs::metadata(dir)?.ino())
 }
 
-/// cgroup id of a cgroup directory a rule may trust as a service (ADR 0004):
+/// cgroup id of a cgroup directory a rule may trust as a service:
 /// under the cgroup v2 root, outside `user.slice`, and owned by root all the
 /// way up. systemd hands delegated subtrees (user units, `Delegate=` services
 /// running as a user) to their owner, who could create a cgroup with any name
@@ -178,7 +178,7 @@ pub fn trusted_cgroup_id(dir: &Path) -> io::Result<u64> {
     }
     if dir.starts_with(root.join("user.slice")) {
         return Err(untrusted(format!(
-            "{} is delegated to a user; use euid instead (ADR 0004)",
+            "{} is delegated to a user; use euid instead",
             dir.display()
         )));
     }

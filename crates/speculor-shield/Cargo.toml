@@ -1,10 +1,12 @@
 [package]
 name = "speculor-shield"
-description = "Shields (M3): the signed feed of D25 (root, shields and timestamp roles), its verification, and the publisher's signing tool."
+description = "Shields: the signed feed (root, shields and timestamp roles), its verification, and the publisher's signing tool."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 base64.workspace = true

@@ -6,6 +6,8 @@ members = ["crates/speculor-agent", "crates/speculor-bpf", "crates/speculor-core
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.99"
+license = "AGPL-3.0-only"
+repository = "https://github.com/ThallesOwnsIt/Speculor"
 publish = false
 
 [workspace.dependencies]

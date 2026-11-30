@@ -1,4 +1,4 @@
-//! User namespaces that already exist (ADR 0006).
+//! User namespaces that already exist.
 //!
 //! Learning sees a user namespace only when one is created. A container or
 //! sandbox started before the session already lives in its namespace and

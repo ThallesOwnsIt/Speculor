@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks allow rules (ADR 0004) as root inside a virtme-ng VM, from an ext4
+# Checks allow rules as root inside a virtme-ng VM, from an ext4
 # filesystem and from a btrfs subvolume. No root is needed on the host.
 #
 # Usage:

@@ -2,7 +2,7 @@
 //! feed's files as published (`root.<N>.json` for every newer root,
 //! `timestamp.json`, `feed.json`, optionally `feed.<N>.json` for earlier
 //! versions, and `shields/<name>`), fetched or carried by hand to a host
-//! without internet (D25g).
+//! without internet.
 //!
 //! Order of checks (TUF's, simplified):
 //! 1. the trusted root (the agent's, or a newer one remembered) proves
@@ -19,7 +19,7 @@
 //! 5. each shield file against its hash and length in the feed.
 //!
 //! On any failure nothing changes: the caller keeps the last verified
-//! shields in force and reports itself degraded (D25f).
+//! shields in force and reports itself degraded.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -187,7 +187,7 @@ pub fn verify(
 
 /// [`verify`] for a bundle this host accepted before and keeps: what has
 /// expired since is noted (`stale: ...` in the notes), not refused, so the
-/// last verified shields stay in force while no newer feed arrives (D25f).
+/// last verified shields stay in force while no newer feed arrives.
 /// Everything else is checked as strictly.
 pub fn verify_stored(
     anchor: &Envelope,

@@ -2,7 +2,7 @@
 /*
  * Speculor guard programs.
  *
- * One decision function per hook, each attachable two ways (ADR 0003):
+ * One decision function per hook, each attachable two ways:
  *   T1  - BPF-LSM program on the hook          (lsm/<hook>)
  *   T1b - fmod_ret program on security_<fn>     (works without "bpf" in the
  *                                                active LSM list)
@@ -10,23 +10,23 @@
  *
  * Hooks:
  *   socket_create          address family, type, protocol (scalars); also the
- *                          operations cut inside user namespaces (P9, ADR 0006)
+ *                          operations cut inside user namespaces
  *   userns_create          creation of a user namespace (kernel 6.1+)
  *   kernel_module_request  module autoload, by requested name; with the
- *                          matrix enabled, decided by origin (ADR 0005)
+ *                          matrix enabled, decided by origin
  *   kernel_read_file       module loads (READING_MODULE, _COMPRESSED): integrity gate and
- *                          shield blocks (ADR 0005, load stage)
+ *                          shield blocks (load stage)
  *   bprm_check_security    execs started by the kernel's usermode helper:
- *                          only trusted files (ADR 0005, executor stage)
+ *                          only trusted files (executor stage)
  *   socket_setsockopt      x_tables configuration (iptables, ip6tables,
  *                          arptables, ebtables) on a socket of a network
- *                          namespace owned by a user namespace (ADR 0006)
+ *                          namespace owned by a user namespace
  *   fs_context_parse_param mount parameters, both mount APIs, for a mount
  *                          set up from a user namespace: filesystems only
- *                          the host can mount, and named types (ADR 0006)
+ *                          the host can mount, and named types
  *
  * Decision: a rule (per family, for user namespaces, per module name) says
- * NONE, AUDIT or DENY. A matching allow rule (ADR 0004: executable, service
+ * NONE, AUDIT or DENY. A matching allow rule (executable, service
  * and/or user) lets the operation through; the decision event says so.
  *
  * Canary: while the agent arms canary_tgid, every hook reports an extra
@@ -98,7 +98,7 @@ enum guard_hook {
 	GH_NETLINK_SEND = 8,
 };
 
-/* Origin classes of the request matrix (ADR 0005), in events. */
+/* Origin classes of the request matrix, in events. */
 enum kmod_class {
 	KC_USER_PRIV = 1,
 	KC_USER_UNPRIV = 2,
@@ -117,7 +117,7 @@ enum guard_reason {
 	/* kernel_read_file: an active shield blocks this module. */
 	GR_BLOCKED = 4,
 	/* socket_create, socket_setsockopt: cut only inside a network namespace
-	 * owned by a user namespace (userns_inside, ADR 0006). */
+	 * owned by a user namespace (userns_inside). */
 	GR_USERNS = 8,
 	/* fs_context_parse_param: a filesystem only the host can mount (no
 	 * FS_USERNS_MOUNT), so the mount could never succeed from here. */
@@ -160,7 +160,7 @@ struct guard_event {
 	__s32 protocol;
 	char comm[16];
 	char name[MODULE_NAME_LEN];
-	/* Identity facts (ADR 0004). */
+	/* Identity facts. */
 	__u64 cgroup_id;
 	__u64 fs_magic;
 	__u32 exe_gen;
@@ -170,8 +170,8 @@ struct guard_event {
 	__u32 euid;
 	__u32 reserved2;
 	/*
-	 * Executable path, for display and for proposing rules; never matched
-	 * (ADR 0004). Names leaf first, path[0] being the file itself. Decision
+	 * Executable path, for display and for proposing rules; never matched.
+	 * Names leaf first, path[0] being the file itself. Decision
 	 * events only.
 	 */
 	__u8 path_depth;
@@ -179,7 +179,7 @@ struct guard_event {
 	__u8 path_flags;
 	__u8 reserved3[6];
 	char path[PATH_COMPONENTS][PATH_NAME_LEN];
-	/* Origin facts (ADR 0005), decision events only. */
+	/* Origin facts, decision events only. */
 	__u8 origin; /* OR_* bits */
 	/* Frames in `stack`; kernel_module_request only. */
 	__u8 stack_depth;
@@ -226,7 +226,7 @@ enum path_flag {
 _Static_assert(sizeof(struct guard_event) == 624, "struct guard_event layout changed");
 
 /*
- * Allow rules (ADR 0004), indexed by the operation they allow. A rule for
+ * Allow rules, indexed by the operation they allow. A rule for
  * kernel_module_request without a module name uses an all-zero name and
  * covers every module. Layouts are mirrored by src/guard.rs; keep in sync.
  */
@@ -294,7 +294,7 @@ struct {
 } userns_rule SEC(".maps");
 
 /*
- * Socket operations cut for callers inside a user namespace (P9, ADR 0006),
+ * Socket operations cut for callers inside a user namespace,
  * by family and protocol; USERNS_ANY_PROTOCOL covers every protocol of the
  * family. These are capability-gated surfaces (nf_tables needs
  * CAP_NET_ADMIN) that an unprivileged user reaches only through a user
@@ -325,7 +325,7 @@ struct {
 } userns_inside SEC(".maps");
 
 /*
- * Socket options cut the same way (ADR 0006), by level and option name:
+ * Socket options cut the same way, by level and option name:
  * the legacy netfilter configuration (x_tables), the setsockopt twin of
  * NETLINK_NETFILTER. Layout mirrored by src/guard.rs.
  */
@@ -343,7 +343,7 @@ struct {
 
 /*
  * Traffic control configuration (qdiscs, classes, filters, actions, chains
- * over rtnetlink) on networks owned by a user namespace (ADR 0008): the
+ * over rtnetlink) on networks owned by a user namespace: the
  * action, in one slot. The message types are fixed in tc_config_type().
  */
 struct {
@@ -366,7 +366,7 @@ struct {
 } sockopt_rules SEC(".maps");
 
 /*
- * Mounts set up from a user namespace (ADR 0006): filesystem types cut by
+ * Mounts set up from a user namespace: filesystem types cut by
  * name, and in fs_cfg the action for every filesystem only the host can
  * mount. Layouts mirrored by src/guard.rs.
  */
@@ -412,7 +412,7 @@ struct {
 } allow_rules SEC(".maps");
 
 /*
- * Request matrix (ADR 0005). Each cell is the action for a request nobody
+ * Request matrix. Each cell is the action for a request nobody
  * authorized, by origin and by module class ([0] other, [1] risky).
  * Authorized requests (an allow rule, an approved kernel pair) are always
  * let through. Layout mirrored by src/guard.rs (KmodMatrix).
@@ -472,7 +472,7 @@ struct {
 	__type(value, __u8);
 } kmod_kernel_ok SEC(".maps");
 
-/* Load and executor stages (ADR 0005). Layout mirrored by src/guard.rs. */
+/* Load and executor stages. Layout mirrored by src/guard.rs. */
 struct load_cfg {
 	/* Module file outside the trusted tree, or writable by others. */
 	__u8 integrity;
@@ -528,7 +528,7 @@ struct {
 } guard_dropped SEC(".maps");
 
 /*
- * Aggregation (ADR 0005, gap 3): while enabled, a decision that agrees in
+ * Aggregation: while enabled, a decision that agrees in
  * operation, identity and verdict with one already reported since the
  * agent last drained the map is only counted, not reported again (no event,
  * no path walk). The agent drains the map periodically, reporting the
@@ -583,7 +583,7 @@ struct caller {
 	__u32 canary_tgid;
 };
 
-/* Who is asking, as allow rules see it (ADR 0004). */
+/* Who is asking, as allow rules see it. */
 struct identity {
 	__u64 exe_ino;
 	__u64 fs_magic;
@@ -646,7 +646,7 @@ static __always_inline int canary_armed(void)
 /*
  * The device stat(2) reports for an inode. btrfs reports a per-subvolume
  * anonymous device; inode numbers repeat across subvolumes of one
- * superblock, so the superblock device alone is not an identity (ADR 0004).
+ * superblock, so the superblock device alone is not an identity.
  * btrfs may be built in or a module: CO-RE resolves btrfs_inode in either
  * BTF, and if btrfs is not loaded the identity is reported as unknown.
  */
@@ -677,7 +677,7 @@ static __always_inline void identity_load(struct identity *id)
 	id->cgroup_id = bpf_get_current_cgroup_id();
 }
 
-/* Executables on other filesystems never match by key (ADR 0004). */
+/* Executables on other filesystems never match by key. */
 static __always_inline int exe_key_usable(const struct identity *id)
 {
 	return id->exe_stat_dev && (id->fs_magic == EXT4_SUPER_MAGIC || id->fs_magic == BTRFS_SUPER_MAGIC);
@@ -847,7 +847,7 @@ __attribute__((noinline)) int path_fill(struct guard_event *e, __u64 fileptr)
 }
 
 /*
- * Who is behind the operation (ADR 0005): kernel thread or not, the kernel
+ * Who is behind the operation: kernel thread or not, the kernel
  * function a kernel thread runs, and whether the credentials could load a
  * module directly. Kernel threads run with the kernel's full credentials,
  * so for them the capability bits say nothing about the origin.
@@ -1038,7 +1038,7 @@ static __always_inline void socket_event(const struct caller *c, const struct id
 
 /*
  * The rule for a socket created in a network namespace owned by a user
- * namespace other than the initial one (ADR 0006), or 0. That owner is
+ * namespace other than the initial one, or 0. That owner is
  * what the kernel checks CAP_NET_ADMIN against, and the only way an
  * unprivileged user holds it. A new socket belongs to the creator's network
  * namespace; one owned by a child user namespace can only be entered from
@@ -1558,7 +1558,7 @@ static __always_inline int kernel_pair_ok(__u64 kfunc, const union module_name *
 }
 
 /*
- * The request matrix (ADR 0005): who asks (user with or without
+ * The request matrix: who asks (user with or without
  * CAP_SYS_MODULE, kernel thread by the function it runs) and what for
  * (risky or other module). Kernel threads are judged by their function,
  * never by their credentials, which always hold every capability.
@@ -1701,7 +1701,7 @@ static __always_inline void module_name_from_leaf(struct guard_event *e)
 }
 
 /*
- * Integrity first, then shields (ADR 0005, load stage). A module file is
+ * Integrity first, then shields (load stage). A module file is
  * trusted when the whole walk is owned by root, writable by no one else,
  * and ends at /lib/modules or /usr/lib/modules. The cryptographic signature
  * stays the kernel's job (module.sig_enforce).

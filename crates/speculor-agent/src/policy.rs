@@ -12,11 +12,11 @@
 //! (socket_create), `module` (kernel_module_request), `fs`
 //! (fs_context_parse_param, the filesystem type), `exe`, one of `unit` or
 //! `cgroup`, and `euid`. A rule needs `unit`, `cgroup` or `euid`; `exe`
-//! never stands alone (ADR 0004). Unknown fields are errors, so a typo
+//! never stands alone. Unknown fields are errors, so a typo
 //! cannot silently widen or narrow a rule.
 //!
 //! What gets cut, i.e. denied unless an allow rule matches, is in `[cut]`;
-//! nothing is cut without it. Approved kernel-thread requests (ADR 0005)
+//! nothing is cut without it. Approved kernel-thread requests
 //! are `[[kernel]]` tables:
 //!
 //! ```toml
@@ -25,10 +25,10 @@
 //! userns = true                # creating user namespaces
 //! userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched",
 //!                  "fs-host-only", "fs-cgroup"]
-//!                              # cut inside user namespaces (ADR 0006)
+//!                              # cut inside user namespaces
 //! socket_options = ["tcp-ulp"] # cut for everyone: TCP upper-layer protocols,
-//!                              # kTLS above all (ADR 0008)
-//! module_autoload = true       # the request matrix of ADR 0005
+//!                              # kTLS above all
+//! module_autoload = true       # the module autoload request matrix
 //! risky_modules = ["net-pf-38", "algif-*"]
 //! blocked_modules = []         # refused at load, whoever asks
 //! module_integrity = true      # module files: root-owned, under /lib/modules
@@ -73,7 +73,7 @@ struct ShieldsEntry {
 
 /// A shield's `[cut]`: the policy's vocabulary minus what is a host's own
 /// hardening (the autoload matrix, module integrity, the executor gate),
-/// and socket families only by number (ADR 0010).
+/// and socket families only by number.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShieldCutEntry {
@@ -149,7 +149,7 @@ impl Families {
 }
 
 /// An operation cut where a user namespace other than the initial one
-/// gives an unprivileged user capabilities (ADR 0006): networks it owns,
+/// gives an unprivileged user capabilities: networks it owns,
 /// mounts set up from it. Written `netlink-netfilter`, `16/12`, `17/*`
 /// (every protocol), `xtables`, `fs-host-only` or `fs-<type>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -167,7 +167,7 @@ pub enum UsernsOp {
     /// cgroup v1, `overlay`, `fuse`).
     Fs(String),
     /// Changing traffic control over rtnetlink: qdiscs, classes, filters,
-    /// actions, chains (ADR 0008). Addresses, routes and links stay open.
+    /// actions, chains. Addresses, routes and links stay open.
     NetSched,
 }
 
@@ -192,7 +192,7 @@ pub const XTABLES_SOCKOPTS: [(i32, i32, &str); 8] = [
     (41, 65, "IP6T_SO_SET_ADD_COUNTERS"),
 ];
 
-/// A socket option cut for everyone (ADR 0008, step 3).
+/// A socket option cut for everyone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SocketOption {
     /// `setsockopt(SOL_TCP, TCP_ULP, ...)`: attaching a TCP upper-layer
@@ -468,12 +468,12 @@ pub fn inside_sockopts(ops: &[UsernsOp]) -> Vec<(i32, i32)> {
     }
 }
 
-/// The operations P9 (ADR 0006) cuts inside user namespaces by default:
+/// The operations cut inside user namespaces by default:
 /// netfilter configuration over both of its channels (netlink and
-/// setsockopt), IPsec and traffic control configuration (ADR 0008, step 3),
-/// filesystems only the host can mount, and cgroup v1 (D21): clearly
+/// setsockopt), IPsec and traffic control configuration,
+/// filesystems only the host can mount, and cgroup v1: clearly
 /// dangerous, and rarely or never legitimate there. Learning adds overlay where no overlay was
-/// mounted inside a user namespace (D21); the rest is the operator's choice.
+/// mounted inside a user namespace; the rest is the operator's choice.
 pub fn default_userns_inside() -> Vec<UsernsOp> {
     vec![
         UsernsOp::NETFILTER,
@@ -495,7 +495,7 @@ pub struct Cut {
     pub userns_inside: Vec<UsernsOp>,
     /// Socket options denied to everyone.
     pub socket_options: Vec<SocketOption>,
-    /// The ADR 0005 request matrix for module autoload.
+    /// The request matrix for module autoload.
     pub module_autoload: bool,
     pub risky_modules: Vec<String>,
     pub blocked_modules: Vec<String>,
@@ -593,8 +593,8 @@ fn shield_settings(e: Option<ShieldsEntry>) -> Result<ShieldSettings, String> {
     })
 }
 
-/// A shield's `[cut]` table, checked (ADR 0010: the policy's vocabulary,
-/// nothing more).
+/// A shield's `[cut]` table, checked: the policy's vocabulary, nothing
+/// more.
 pub fn parse_shield_cut(table: toml::Table) -> Result<Cut, String> {
     let c: ShieldCutEntry = toml::Value::Table(table)
         .try_into()
@@ -966,7 +966,11 @@ mod tests {
     #[test]
     fn rejects_what_alone_typos_and_ambiguity() {
         let exe_only = "[[allow]]\nhook = \"socket_create\"\nfamily = 38\nexe = \"/usr/bin/x\"\n";
-        assert!(parse(exe_only).unwrap_err().contains("ADR 0004"));
+        assert!(
+            parse(exe_only)
+                .unwrap_err()
+                .contains("launched and injected by anyone")
+        );
         let typo = "[[allow]]\nhook = \"socket_create\"\nfamily = 38\neuid = 0\nexee = \"/x\"\n";
         assert!(parse(typo).is_err());
         let both = "[[allow]]\nhook = \"userns_create\"\nunit = \"a.service\"\ncgroup = \"/sys/fs/cgroup/a\"\n";
@@ -1077,7 +1081,7 @@ mod tests {
                 UsernsOp::cgroup_v1()
             ],
             "netfilter over both channels, IPsec, traffic control, host-only filesystems, \
-             cgroup v1 (D21)"
+             cgroup v1"
         );
         assert_eq!(UsernsOp::XFRM.name(), "netlink-xfrm");
         let fs = parse_policy(

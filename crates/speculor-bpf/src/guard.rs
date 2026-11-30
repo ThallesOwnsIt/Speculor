@@ -1,4 +1,4 @@
-//! The guard engine (ADR 0003).
+//! The guard engine.
 //!
 //! BPF programs on `socket_create`, `userns_create` and
 //! `kernel_module_request`, each attachable at T1 (BPF-LSM) or T1b
@@ -50,17 +50,17 @@ pub enum Hook {
     UsernsCreate,
     KernelModuleRequest,
     /// Module loads (`READING_MODULE`): integrity gate and shield blocks
-    /// (ADR 0005, load stage).
+    /// (load stage).
     KernelReadFile,
-    /// Execs started by the kernel's usermode helper (ADR 0005, executor).
+    /// Execs started by the kernel's usermode helper (executor stage).
     BprmCheck,
     /// Socket options: x_tables configuration in a network namespace owned
-    /// by a user namespace (ADR 0006).
+    /// by a user namespace.
     SocketSetsockopt,
-    /// Mount parameters, for a mount set up from a user namespace (ADR 0006).
+    /// Mount parameters, for a mount set up from a user namespace.
     FsContextParseParam,
     /// Netlink messages: traffic control configuration on a network owned by
-    /// a user namespace (ADR 0008).
+    /// a user namespace.
     NetlinkSend,
 }
 
@@ -89,7 +89,7 @@ impl Hook {
         }
     }
 
-    /// Hooks that take allow rules (ADR 0004).
+    /// Hooks that take allow rules.
     pub fn takes_allow_rules(self) -> bool {
         matches!(
             self,
@@ -208,7 +208,7 @@ pub struct GuardEvent {
     pub sock_type: i32,
     pub protocol: i32,
     /// Device of the executable's superblock, kernel encoding. Not a safe
-    /// identity on btrfs; use [`GuardEvent::exe_key`] (ADR 0004).
+    /// identity on btrfs; use [`GuardEvent::exe_key`].
     pub exe_dev: u32,
     pub exe_ino: u64,
     /// Inode generation of the executable.
@@ -231,9 +231,9 @@ pub struct GuardEvent {
     /// the caller's mount namespace. `None` when it was too deep or a name
     /// too long to report in full. For display and for proposing rules:
     /// check it against [`GuardEvent::exe_key`] before trusting it, and
-    /// never match on it (ADR 0004).
+    /// never match on it.
     pub exe_path: Option<std::path::PathBuf>,
-    /// Origin facts (ADR 0005), decision events only.
+    /// Origin facts, decision events only.
     pub origin: Origin,
     /// Kernel return addresses that reached the hook, innermost first
     /// (`kernel_module_request` only). Resolve with [`crate::ksyms`].
@@ -254,7 +254,7 @@ pub const REASON_UNTRUSTED: u8 = 2;
 pub const REASON_BLOCKED: u8 = 4;
 /// `socket_create`, `socket_setsockopt`, `fs_context_parse_param`: cut
 /// only because of a user namespace other than the initial one (the
-/// socket's network, the mount's context; ADR 0006).
+/// socket's network, the mount's context).
 pub const REASON_USERNS: u8 = 8;
 /// `fs_context_parse_param`: the filesystem is one only the host can mount
 /// (no `FS_USERNS_MOUNT`), so the mount could never succeed from there.
@@ -278,7 +278,7 @@ pub const TCP_ULP: (i32, i32) = (6, 31);
 /// program names `TCP_ULP` and the x_tables options (`guard.bpf.c`).
 pub const SOCKOPT_NAMES: [&str; 2] = ["tcp-ulp", "xtables"];
 
-/// Origin classes of the request matrix (ADR 0005).
+/// Origin classes of the request matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KmodClass {
     UserPrivileged,
@@ -301,7 +301,7 @@ impl KmodClass {
     }
 }
 
-/// The request matrix (ADR 0005): the action for each unauthorized request,
+/// The request matrix: the action for each unauthorized request,
 /// by origin, as `[other module, risky module]`. Authorized requests (an
 /// allow rule for a user; an approved pair for a kernel function) always
 /// pass and are recorded.
@@ -315,7 +315,7 @@ pub struct KmodMatrix {
 }
 
 impl KmodMatrix {
-    /// ADR 0005, enforcing.
+    /// The module autoload request matrix, enforcing.
     pub const ENFORCE: Self = Self {
         user_privileged: [Action::Audit, Action::Audit],
         user_unprivileged: [Action::Deny, Action::Deny],
@@ -356,7 +356,7 @@ impl KmodMatrix {
     }
 }
 
-/// Load and executor stages (ADR 0005).
+/// Load and executor stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadPolicy {
     /// Module file outside the trusted tree, or writable by others.
@@ -419,7 +419,7 @@ fn module_key_allow_empty(name: &str) -> io::Result<[u8; MODULE_NAME_LEN]> {
     }
 }
 
-/// Who is behind an operation (ADR 0005).
+/// Who is behind an operation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Origin {
     /// A kernel thread made the request, not a user process.
@@ -446,7 +446,7 @@ impl Origin {
 }
 
 impl GuardEvent {
-    /// The executable key of ADR 0004, or `None` when the executable is on a
+    /// The executable's identity key, or `None` when the executable is on a
     /// filesystem that is not eligible or its subvolume could not be resolved.
     pub fn exe_key(&self) -> Option<identity::ExeKey> {
         if !identity::eligible_fs(self.fs_magic) || self.exe_stat_dev == 0 {
@@ -620,7 +620,7 @@ const ALLOW_KEY_SIZE: usize = 72;
 const ALLOW_ID_SIZE: usize = 32;
 const ALLOW_SET_SIZE: usize = 8 + ALLOW_PER_OP * ALLOW_ID_SIZE;
 
-/// An allow rule (ADR 0004): lets an operation through for callers that
+/// An allow rule: lets an operation through for callers that
 /// match every fact the rule sets. A rule must name a service (`cgroup_id`)
 /// or a user (`euid`); the executable alone is never enough, because anyone
 /// can launch it and inject code into it.
@@ -642,18 +642,18 @@ pub struct AllowRule {
 }
 
 impl AllowRule {
-    /// Checks the rule against ADR 0004 and the hook's needs.
+    /// Checks the rule: never the executable alone, and what the hook needs.
     pub fn validate(&self) -> Result<(), String> {
         if !self.hook.takes_allow_rules() {
             return Err(format!(
-                "{} takes no allow rules; it has its own policy (ADR 0005)",
+                "{} takes no allow rules; it has its own policy",
                 self.hook.name()
             ));
         }
         if self.cgroup_id.is_none() && self.euid.is_none() {
             return Err(
                 "an allow rule needs a service (cgroup) or a user (euid): the executable alone \
-                 can be launched and injected by anyone (ADR 0004)"
+                 can be launched and injected by anyone"
                     .into(),
             );
         }
@@ -1036,7 +1036,7 @@ impl Guard {
     }
 
     /// Replaces the mount cuts for mounts set up from a user namespace other
-    /// than the initial one (ADR 0006): `host_only` cuts every filesystem
+    /// than the initial one: `host_only` cuts every filesystem
     /// only the host can mount (no `FS_USERNS_MOUNT`); `types` names more,
     /// as the kernel calls them (`cgroup` is v1, `overlay`, `fuse`), each
     /// with its action. [`Action::None`] cuts nothing.
@@ -1079,7 +1079,7 @@ impl Guard {
 
     /// Replaces the socket options, `(level, option name)`, cut on sockets of
     /// a network namespace owned by a user namespace other than the initial
-    /// one (ADR 0006). An empty list, or [`Action::None`], cuts nothing.
+    /// one. An empty list, or [`Action::None`], cuts nothing.
     pub fn set_userns_sockopt(&self, opts: &[((i32, i32), Action)]) -> libbpf_rs::Result<()> {
         if opts.len() > USERNS_SOCKOPT_MAX {
             return Err(io::Error::new(
@@ -1117,7 +1117,7 @@ impl Guard {
     }
 
     /// Replaces the socket operations cut for callers inside a user
-    /// namespace (ADR 0006): `(family, protocol)`, `None` for every protocol
+    /// namespace: `(family, protocol)`, `None` for every protocol
     /// of the family, each with its action ([`Action::None`] entries are left
     /// out). Callers in the initial user namespace are not affected.
     pub fn set_userns_inside(&self, ops: &[((u32, Option<i32>), Action)]) -> libbpf_rs::Result<()> {
@@ -1211,7 +1211,7 @@ impl Guard {
         Ok(())
     }
 
-    /// Enables the request matrix for `kernel_module_request` (ADR 0005).
+    /// Enables the request matrix for `kernel_module_request`.
     /// Per-name module rules and the module default stop applying.
     pub fn set_kmod_matrix(&self, matrix: &KmodMatrix) -> libbpf_rs::Result<()> {
         self.skel
@@ -1267,7 +1267,7 @@ impl Guard {
         replace_set(&self.skel.maps.kmod_kernel_ok, keys)
     }
 
-    /// Load and executor stages (ADR 0005).
+    /// Load and executor stages.
     pub fn set_load_policy(&self, policy: &LoadPolicy) -> libbpf_rs::Result<()> {
         let mut b = [0u8; 8];
         b[0] = policy.integrity as u8;
@@ -1830,7 +1830,10 @@ mod tests {
                 euid: Some(0),
                 ..rule(hook)
             };
-            assert!(r.validate().unwrap_err().contains("ADR 0005"), "{hook:?}");
+            assert!(
+                r.validate().unwrap_err().contains("has its own policy"),
+                "{hook:?}"
+            );
         }
     }
 
@@ -2025,7 +2028,12 @@ mod tests {
             exe: Some(exe),
             ..rule(Hook::SocketCreate)
         };
-        assert!(only_exe.validate().unwrap_err().contains("ADR 0004"));
+        assert!(
+            only_exe
+                .validate()
+                .unwrap_err()
+                .contains("launched and injected by anyone")
+        );
         let with_user = AllowRule {
             euid: Some(1000),
             ..only_exe.clone()

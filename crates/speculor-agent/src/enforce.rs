@@ -1,6 +1,6 @@
 //! `speculor enforce` and `speculor daemon`: apply a policy.
 //!
-//! The daemon (D23, D24) is the same loop with more around it: it learns in
+//! The daemon is the same loop with more around it: it learns in
 //! the background (what the policy does not cut is audited and recorded,
 //! denials never become candidates), answers `speculor status` and
 //! `speculor ctl` on its control socket, writes structured entries to the
@@ -10,14 +10,14 @@
 //!
 //! It loads the guard at the best working tier per hook, proves each hook
 //! with its canary self-test, applies the policy's `[cut]`, allow rules
-//! (ADR 0004) and kernel approvals (ADR 0005), and keeps the rules current
+//! and kernel approvals, and keeps the rules current
 //! across upgrades and restarts. Every decision is reported as one line.
 //!
 //! Nothing is pinned: when the process exits, by any means, the programs
 //! detach and the host is as it was. `--observe` turns every denial into an
 //! audit, to rehearse a policy before enforcing it.
 //!
-//! While running (ADR 0006): SIGHUP reloads the policy file (a file that
+//! While running: SIGHUP reloads the policy file (a file that
 //! does not parse leaves the current policy in force); SIGUSR1 stops cutting
 //! the creation of user namespaces at once, keeping the operations cut
 //! inside them, so relaxing never leaves the host without that protection;
@@ -67,11 +67,11 @@ pub struct Options {
     /// Report what would be denied, deny nothing.
     pub observe: bool,
     pub duration: Option<Duration>,
-    /// Learn in the background while enforcing (the daemon, D23).
+    /// Learn in the background while enforcing (the daemon).
     pub learn: Option<LearnOpts>,
     /// Answer `speculor status` and `speculor ctl` on this socket.
     pub control: Option<PathBuf>,
-    /// Re-run every hook's canary this often (D24).
+    /// Re-run every hook's canary this often.
     pub canary_every: Option<Duration>,
     pub log: journal::Format,
     /// A missing policy file, or one without `[cut]`, means learning only
@@ -116,7 +116,7 @@ pub struct Summary {
     /// process exits, until systemd starts the service again or stops it.
     pub held_by_systemd: bool,
     /// The periodic canary found a hook that stopped working, and systemd
-    /// holds the programs: exit so it restarts the service (D24).
+    /// holds the programs: exit so it restarts the service.
     pub canary_failed: Option<String>,
 }
 
@@ -199,7 +199,7 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     let mut shields = opts.shields.as_ref().map(ShieldState::new);
     if let Some(sh) = &mut shields {
         sh.load();
-        // No learning session yet: P2 waits for the first evaluation in the
+        // No learning session yet: a clean history (enforce at once) waits for the first evaluation in the
         // loop, a few seconds later.
         let (said, _) = sh.evaluate((!opts.observe).then_some(&cut), &settings, &|_| None);
         for (_, line) in said {
@@ -1121,7 +1121,7 @@ impl Agent<'_> {
         }
     }
 
-    /// D24. Returns whether to exit: only when systemd holds the programs
+    /// Returns whether to exit: only when systemd holds the programs
     /// and restarts the service; run by hand, exiting would leave the host
     /// unprotected, so the process stays up, degraded.
     fn canary_failed(&mut self, why: String) -> bool {
@@ -1131,7 +1131,7 @@ impl Agent<'_> {
             "{now} speculor: CANARY FAILED: {why} stopped proving it works. {}",
             if exit {
                 "Exiting so systemd restarts speculor, which tests every hook again; the programs \
-                 systemd holds stay attached meanwhile (D24)."
+                 systemd holds stay attached meanwhile."
             } else {
                 "Not under systemd: staying up, degraded; restart speculor to test every hook again."
             }
@@ -1250,7 +1250,7 @@ pub struct ShieldStatus {
     pub since: Option<String>,
     /// The module that turned the fallback cut on.
     pub fallback: Option<String>,
-    /// "class" or "flaw" (D30).
+    /// "class" or "flaw".
     pub kind: &'static str,
     /// The host's policy already cuts all of it.
     pub covered: bool,
@@ -1721,7 +1721,7 @@ fn apply(
 }
 
 /// Whether an allow rule covers a learned observation (same operation and
-/// identity), to tell P2's "outside the allow rules".
+/// identity), to tell what was used "outside the allow rules".
 fn covers_observation(s: &AllowSpec, o: &learn::Observation) -> bool {
     s.hook == o.op.hook
         && s.family.is_none_or(|f| o.op.family == Some(f))
@@ -1741,7 +1741,7 @@ fn covers_observation(s: &AllowSpec, o: &learn::Observation) -> bool {
 }
 
 /// What learning saw of a cut: how long it learned and which programs
-/// outside `allowed` used it (P2).
+/// outside `allowed` used it.
 fn history_for(
     learning: Option<&LearnSession>,
     allowed: &[AllowSpec],
@@ -1781,7 +1781,7 @@ struct Live {
     fallback: Option<String>,
     /// Allow rules from its hints on this host: (program, rule).
     hints: Vec<(String, AllowSpec)>,
-    /// The host's policy already cuts all of it (D30).
+    /// The host's policy already cuts all of it.
     covered: bool,
 }
 
@@ -1824,7 +1824,7 @@ impl ShieldState {
     }
 
     /// Reads the store again. A store that fails its check leaves the last
-    /// good set in force (D25f).
+    /// good set in force.
     fn load(&mut self) {
         // The anchor is read again too: a package that brings one, or an
         // operator who installs it, needs no restart. One that vanished

@@ -1,4 +1,4 @@
-# Speculor (D23, D24): one service. It learns all the time (what a shield
+# Speculor: one service. It learns all the time (what a shield
 # could cut, and which program, service and user used it) and, once
 # /etc/speculor/policy.toml exists, applies it too. Without a policy it only
 # learns; candidates for review in /var/lib/speculor/learned.toml. It starts

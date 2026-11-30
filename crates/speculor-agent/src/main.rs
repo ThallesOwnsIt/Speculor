@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use speculor_agent::posture::{self, render, sysroot::SysRoot};
-use speculor_agent::{control, enforce, journal, learn, policy, shield};
+use speculor_agent::{control, enforce, journal, learn, policy, report, shield};
 use speculor_bpf::allowlist::{Resolver, Service};
 use speculor_bpf::guard::{Hook, Tier};
 
@@ -70,7 +70,7 @@ enum Command {
         #[arg(long)]
         duration: Option<u64>,
     },
-    /// The service (D23, D24): applies the policy when there is one, learns
+    /// The service: applies the policy when there is one, learns
     /// in the background all the time, answers `speculor status` and
     /// `speculor ctl`, and re-runs every hook's self-test periodically.
     /// Without a policy file it only learns. Needs root.
@@ -133,6 +133,28 @@ enum Command {
         action: ShieldCommand,
     },
     /// Work with allow-rule policy files.
+    /// Write one file with what is needed to look into a problem: this host,
+    /// the service, its status, posture, policy and recent journal. Nothing
+    /// is sent anywhere; read the file before sending it. Needs root.
+    Report {
+        /// Where to write (default: speculor-report-<host>-<time>.txt here).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// How far back the journal goes, as journalctl --since takes it.
+        #[arg(long, default_value = "-24h", allow_hyphen_values = true)]
+        since: String,
+        /// Include the candidate policy (it lists every program learned).
+        #[arg(long)]
+        with_learned: bool,
+        #[arg(long, default_value = "/etc/speculor/policy.toml")]
+        policy: PathBuf,
+        #[arg(long, default_value = "/var/lib/speculor/learned.toml")]
+        learned: PathBuf,
+        #[arg(long, default_value = "/etc/speculor/speculor.env")]
+        env: PathBuf,
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
+    },
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
@@ -296,6 +318,68 @@ fn main() -> ExitCode {
                     control,
                 },
         } => shield_import(&bundle, &store, &anchor, &control),
+        Command::Report {
+            out,
+            since,
+            with_learned,
+            policy,
+            learned,
+            env,
+            control,
+        } => {
+            // /proc/self belongs to the process's effective user.
+            let euid = std::fs::metadata("/proc/self")
+                .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+                .unwrap_or(u32::MAX);
+            if euid != 0 {
+                eprintln!("speculor: report needs root (the journal and the control socket)");
+                return ExitCode::from(2);
+            }
+            let status = control::request(&control, "status").and_then(|reply| {
+                match serde_json::from_str::<serde_json::Value>(&reply) {
+                    Ok(v) if v.get("ok") == Some(&serde_json::Value::Bool(false)) => {
+                        Err(v["message"].as_str().unwrap_or(&reply).to_string())
+                    }
+                    Ok(v) => Ok((
+                        status_text(&v),
+                        serde_json::to_string_pretty(&v).unwrap_or(reply) + "\n",
+                    )),
+                    Err(e) => Err(format!("unreadable reply ({e})")),
+                }
+            });
+            let opts = report::Options {
+                out,
+                since,
+                with_learned,
+                policy,
+                learned,
+                env,
+                status,
+            };
+            match report::write(&opts) {
+                Ok(w) => {
+                    let names: Vec<String> = w.sections.iter().map(|(n, _)| n.clone()).collect();
+                    println!(
+                        "speculor: report written to {} ({} KB)",
+                        w.path.display(),
+                        w.bytes.div_ceil(1024)
+                    );
+                    println!("  {}", names.join(" · "));
+                    println!(
+                        "  It names this host, and the programs, services and users seen on it. \
+                         Read it before sending it."
+                    );
+                    if !with_learned {
+                        println!("  The candidate policy is left out; add it with --with-learned.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("speculor: cannot write the report: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Status { json, control } => match control::request(&control, "status") {
             Ok(reply) if json => write_stdout(&reply),
             Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply) {
@@ -345,7 +429,7 @@ fn main() -> ExitCode {
 }
 
 /// Runs `enforce` or `daemon` and prints the closing line. Exit 3: the
-/// periodic canary failed and systemd should restart the service (D24).
+/// periodic canary failed and systemd should restart the service.
 fn run_agent(policy: &Path, opts: enforce::Options) -> ExitCode {
     let mut out = std::io::stdout();
     match enforce::run(policy, opts, &mut out) {

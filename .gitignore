@@ -14,3 +14,6 @@
 # Learned policies name programs, services and users of a host.
 /speculor-learned.toml
 /speculor-learned.toml.tmp
+
+# Python bytecode
+__pycache__/

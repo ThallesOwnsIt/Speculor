@@ -233,7 +233,7 @@ const ALL_TIERS: [(Hook, Tier); 8] = [
 ];
 
 /// The default inside cuts plus overlay, as learning writes them where no
-/// overlay was mounted inside a user namespace (D21).
+/// overlay was mounted inside a user namespace.
 fn defaults_and_overlay() -> Vec<crate::policy::UsernsOp> {
     let mut v = crate::policy::default_userns_inside();
     v.push(crate::policy::UsernsOp::overlay());
@@ -242,7 +242,7 @@ fn defaults_and_overlay() -> Vec<crate::policy::UsernsOp> {
 
 #[test]
 fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
-    // P9 (ADR 0006): the hybrid default.
+    // The hybrid default.
     let quiet = Learner::default();
     let s = session(ALL_TIERS.to_vec());
     let cut = render::learned_cut(&quiet, &s);

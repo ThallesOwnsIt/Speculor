@@ -1,4 +1,4 @@
-//! Lab check for ADR 0005: the request matrix, the load stage and the
+//! Lab check for module autoload: the request matrix, the load stage and the
 //! executor stage. Run as root, **inside a VM only**: it applies rules to
 //! every process (kernel threads and usermode-helper execs belong to no
 //! process scope) and temporarily points `kernel.modprobe` at a file owned

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes a shield's [applies] from the trackers' structured records, so no
-version is ever typed by hand (ADR 0010, P3).
+version is ever typed by hand.
 
 Inputs (saved by the caller, read as data, never run):
   --ubuntu   https://ubuntu.com/security/cves/<CVE>.json

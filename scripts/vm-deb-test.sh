@@ -5,10 +5,12 @@
 # distribution's own kernel; a policy rehearsed, then enforced; a shield
 # bundle imported (development root, never shipped) and judged against the
 # kernel package by the trackers' lines; how modprobe loads modules
-# (finit_module or init_module with a buffer, ADR 0005); upgrade with the
+# (finit_module or init_module with a buffer); upgrade with the
 # service running; a reboot; removal detaches everything; purge.
 #
 #   scripts/vm-deb-test.sh target/deb/speculor_*.deb [ubuntu-22.04 ubuntu-24.04 debian-12 ...]
+#   An image name ending in +manual starts from an install made from the source
+#   tree (scripts/install.sh) running, which the package must move aside safely.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo="$(pwd)"
@@ -19,7 +21,7 @@ mkdir -p "$images"
 # shellcheck source=scripts/vm-cloud.sh
 . scripts/vm-cloud.sh
 
-echo "== a development root and a bundle: the Copy Fail shield and a class shield"
+echo "== a development root and a bundle: a flaw shield (for a flaw every kernel here has fixed) and a class shield"
 cargo build -q -p speculor-shield --bin speculor-sign
 sign="$repo/target/debug/speculor-sign"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -29,7 +31,18 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
   "$sign" root --out root.1.json --version 1 --root-key root.key.pub --shields-key shields.key.pub \
     --timestamp-key ts.key.pub --sign root.key >/dev/null
   mkdir src bundle
-  cp "$repo/docs/shields/SPEC-2026-0001.toml" src/SPEC-2026-0001
+  cat > src/lab-flaw <<EOF
+id = "lab-flaw"
+kind = "flaw"
+title = "lab: a flaw every kernel here has fixed"
+threat = ["lab"]
+severity = "disclosed"
+expires = "$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
+[applies]
+kernel = [ { upstream = true, introduced = "2.6", fixed = ["3.0"] } ]
+[cut]
+socket_families = [38]
+EOF
   cat > src/lab-class <<EOF
 id = "lab-class"
 kind = "class"
@@ -70,7 +83,25 @@ echo "   lsm: $(cat /sys/kernel/security/lsm)"
 cd ~
 tar -xzf payload.tgz
 export DEBIAN_FRONTEND=noninteractive
+if [[ "${MANUAL:-0}" == 1 ]]; then
+  echo "== an install from the source tree runs first (unit in /etc, binary in /usr/local/sbin)"
+  mkdir -p manual && dpkg-deb -x speculor.deb manual
+  sudo install -m 0755 manual/usr/sbin/speculor /usr/local/sbin/speculor
+  sed 's|/usr/sbin/speculor|/usr/local/sbin/speculor|' manual/usr/lib/systemd/system/speculor.service \
+    | sudo tee /etc/systemd/system/speculor.service >/dev/null
+  sudo install -D -m 0644 manual/etc/speculor/speculor.env /etc/speculor/speculor.env
+  sudo systemctl daemon-reload && sudo systemctl enable --now speculor >/dev/null 2>&1
+  sleep 4
+  check "the manual install runs, holding its programs in systemd" test "$(systemctl show -p NFileDescriptorStore --value speculor)" -gt 0
+fi
 sudo apt-get install -y -q ./speculor.deb > install.log 2>&1
+if [[ "${MANUAL:-0}" == 1 ]]; then
+  grep -i 'moved an earlier install' install.log | sed 's/^/  | /'
+  check "systemd is still answering" systemctl --version
+  check "systemd did not freeze or crash" bash -c "! sudo journalctl -b --no-pager | grep -qiE 'Caught <ABRT>|Freezing execution'"
+  check "the manual unit and binary were moved aside" test -f /etc/systemd/system/speculor.service.manual-install.bak -a -f /usr/local/sbin/speculor.manual-install.bak -a ! -e /etc/systemd/system/speculor.service -a ! -e /usr/local/sbin/speculor
+  check "the package's unit is the one in use" bash -c "systemctl show -p FragmentPath --value speculor | grep -q /usr/lib/systemd/system/speculor.service"
+fi
 tail -8 install.log | sed 's/^/  | /'
 check "the package installed" dpkg -s speculor
 for _ in $(seq 1 40); do systemctl is-active -q speculor && break; sleep 0.5; done
@@ -116,21 +147,32 @@ else
   check "imported, the daemon reloaded" grep -q 'daemon reloaded' imp.txt
   sleep 1
   sudo speculor status > s2.txt; sed -n '/^shields:/,/^health/p' s2.txt | sed 's/^/  | /'
-  sudo speculor shield check bundle/shields/SPEC-2026-0001 | tail -3 | sed 's/^/  | /'
+  sudo speculor shield check bundle/shields/lab-flaw | tail -3 | sed 's/^/  | /'
   check "the class shield is in audit, for every kernel" grep -q 'lab-class  *audit' s2.txt
 fi
 
+echo "== speculor report"
+sudo speculor report --out ~/report.txt > rep.log 2>&1; sed 's/^/  | /' rep.log
+check "the report was written, owner-only, readable by the user who ran sudo" bash -c "test -O ~/report.txt && test \"\$(stat -c %a ~/report.txt)\" = 600"
+check "it has the status, posture, policy and journal" bash -c "grep -q '===== status =====' ~/report.txt && grep -q '===== posture =====' ~/report.txt && grep -q 'socket_families = \\[38\\]' ~/report.txt && grep -q 'DENY  socket_create AF_ALG' ~/report.txt"
+check "the candidate policy only when asked" bash -c "! grep -q '===== candidate policy' ~/report.txt"
+check "a second report never replaces the first" bash -c "! sudo speculor report --out ~/report.txt 2>/dev/null"
+
 echo "== upgrade with the service running"
 pid1=$(systemctl show -p MainPID --value speculor)
+fds1=$(systemctl show -p NFileDescriptorStore --value speculor)
 sudo dpkg -i speculor.deb > up.log 2>&1
 sleep 3
 pid2=$(systemctl show -p MainPID --value speculor)
 check "restarted by the upgrade" test "$pid1" != "$pid2"
+fds2=$(systemctl show -p NFileDescriptorStore --value speculor)
+echo "  | programs held by systemd: $fds1 before the upgrade, $fds2 after"
+check "systemd holds only the new process's programs after the upgrade" test "$fds1" = "$fds2"
 expect_alg PermissionError "still enforcing after it"
 if [[ "${HAS_ANCHOR:-0}" == 1 ]]; then
   check "the policy was kept" sudo test -f /etc/speculor/policy.toml
 else
-  check "the policy and the shields were kept" sudo bash -c "test -f /etc/speculor/policy.toml && speculor status | grep -q SPEC-2026-0001"
+  check "the policy and the shields were kept" sudo bash -c "test -f /etc/speculor/policy.toml && speculor status | grep -q lab-flaw"
 fi
 echo "Summary-before-reboot: $fails"
 EOF
@@ -172,13 +214,15 @@ total=0
 # A package with the production anchor: the development bundle must be refused.
 has_anchor=$(dpkg-deb -c "$deb" | grep -c 'usr/share/speculor/root.json$' || true)
 for t in "${targets[@]}"; do
-  cloud_image "$t"
-  disk="$images/test-$t.qcow2"
+  manual=0; img=$t
+  [[ $t == *+manual ]] && { manual=1; img=${t%+manual}; }
+  cloud_image "$img"
+  disk="$images/test-$img.qcow2"
   rm -f "$disk"; qemu-img create -q -f qcow2 -F qcow2 -b "$CLOUD_IMG" "$disk" 12G
-  cloud_boot "$disk" "speculor-test-$t" 2 2048
+  cloud_boot "$disk" "speculor-test-$img" 2 2048
   vm_scp_to "$deb" speculor.deb
   vm_scp_to "$work/payload.tgz" payload.tgz
-  out=$(vm_ssh "HAS_ANCHOR=$has_anchor bash -s" < <(guest_test) 2>&1) || true
+  out=$(vm_ssh "HAS_ANCHOR=$has_anchor MANUAL=$manual bash -s" < <(guest_test) 2>&1) || true
   echo "$out"
   vm_ssh 'sudo systemctl reboot' 2>/dev/null || true
   sleep 10

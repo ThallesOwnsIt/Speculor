@@ -1,6 +1,6 @@
 //! Signals. Ctrl-C or SIGTERM stops, so a learning session still writes its
 //! result and enforcing detaches cleanly. While enforcing, the operator also
-//! steers the running process (ADR 0006):
+//! steers the running process:
 //!
 //! - SIGHUP reloads the policy file;
 //! - SIGUSR1 stops cutting the creation of user namespaces at once, keeping

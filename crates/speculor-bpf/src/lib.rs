@@ -1,7 +1,7 @@
 //! BPF programs of the Speculor agent and their userspace loader.
 //!
 //! Loading programs requires root. The minimal capability set is still an
-//! open question (ADR 0003).
+//! open question.
 
 pub mod allowlist;
 pub mod guard;

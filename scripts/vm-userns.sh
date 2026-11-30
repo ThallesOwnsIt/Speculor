@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# P9 (ADR 0006), as root inside a virtme-ng VM: the cut on creating user
+# User namespaces, as root inside a virtme-ng VM: the cut on creating user
 # namespaces, the operations cut inside them (netfilter over netlink and over
 # setsockopt, i.e. x_tables, including a socket handed out of the namespace;
-# IPsec over netlink; and TCP upper-layer protocols, kTLS, cut for everyone,
-# ADR 0008;
+# IPsec over netlink; and TCP upper-layer protocols, kTLS, cut for everyone;
 # mounts of filesystems only the host can mount, cgroup v1 and overlay,
 # including a mount context handed out), learning's hybrid choices, and the
 # operator's controls:

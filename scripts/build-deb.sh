@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the speculor .deb (D31). Run it on the oldest distribution it must
+# Builds the speculor .deb. Run it on the oldest distribution it must
 # install on: the binary needs the glibc it was built against or newer
 # (Ubuntu 22.04 -> glibc 2.35: Ubuntu 22.04+, Debian 12+).
 # scripts/vm-build-deb.sh runs it in an Ubuntu 22.04 VM.
@@ -68,6 +68,7 @@ grep -q '^ExecStart=/usr/sbin/speculor daemon' "$tree/usr/lib/systemd/system/spe
 install -D -m 0644 packaging/speculor.env "$tree/etc/speculor/speculor.env"
 [[ $anchor == 1 ]] && install -D -m 0644 packaging/trust/root.json "$tree/usr/share/speculor/root.json"
 install -D -m 0644 packaging/deb/copyright "$tree/usr/share/doc/speculor/copyright"
+install -m 0644 LICENSE "$tree/usr/share/doc/speculor/LICENSE"
 install -d "$tree/DEBIAN"
 install -m 0755 packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm "$tree/DEBIAN/"
 echo /etc/speculor/speculor.env > "$tree/DEBIAN/conffiles"

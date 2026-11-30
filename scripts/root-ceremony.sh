@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The production root ceremony without hardware tokens (ADR 0010, D27).
+# The production root ceremony without hardware tokens.
 # The owner runs it in a terminal of their own: it asks for passphrases.
 #
 # What it does, with the network down:

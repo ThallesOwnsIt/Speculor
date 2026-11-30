@@ -158,7 +158,7 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
     if !kernel.is_empty() {
         let _ = writeln!(
             s,
-            "\n# ==== Requests by kernel threads (ADR 0005)\n\
+            "\n# ==== Requests by kernel threads\n\
              # Allow rules cannot name a kernel thread. These feed the request matrix:\n\
              # internal functions may be allowed per (function, module); handoff and\n\
              # unknown origins are never trusted as internal."
@@ -211,7 +211,7 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
     if !stages.is_empty() {
         let _ = writeln!(
             s,
-            "\n# ==== Module loads and usermode-helper execs (ADR 0005 load and executor stages)"
+            "\n# ==== Module loads and usermode-helper execs (module autoload: load and executor stages)"
         );
         for o in &stages {
             let _ = writeln!(
@@ -235,8 +235,8 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
 
 /// The `[cut]` table a learned policy starts from: everything learning
 /// audited, for the hooks that worked during the session. User namespaces
-/// follow P9 (ADR 0006): creating them is cut only if nothing created one
-/// while learning and no process lived in one; the operations P9 names stay
+/// follow the hybrid default: creating them is cut only if nothing created one
+/// while learning and no process lived in one; the operations it names stay
 /// cut inside them either way.
 pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
     let has = |h: Hook| session.tiers.iter().any(|(x, _)| *x == h);
@@ -401,7 +401,7 @@ fn cut_section(
     let mut s = String::from(
         "\n# ==== What `speculor enforce` denies unless an allow rule below matches.\n\
          # Rehearse first with `speculor enforce --observe`. risky_modules is a shield\n\
-         # decision (P9): while it is empty, module requests by kernel threads are\n\
+         # decision: while it is empty, module requests by kernel threads are\n\
          # never denied, and unprivileged processes without a rule still are.\n#\n",
     );
     if !broken.is_empty() {
@@ -461,7 +461,7 @@ fn cut_section(
               # checked (/proc was unreadable), so creating them stays open.\n";
     } else {
         s += "# userns = false: user namespaces are in use on this host, so creating them\n\
-              # stays open; userns_inside cuts operations inside them instead (P9).\n";
+              # stays open; userns_inside cuts operations inside them instead.\n";
         s += &comment(&userns_users(learner, session, users));
     }
     if session
@@ -471,7 +471,7 @@ fn cut_section(
     {
         if cut.userns_inside.contains(&UsernsOp::overlay()) {
             s += "#\n# fs-overlay: nothing mounted an overlay inside a user namespace while learning,\n\
-                  # so it is cut there (D21). Rootless containers (podman, docker) mount one:\n\
+                  # so it is cut there. Rootless containers (podman, docker) mount one:\n\
                   # if this host gets them, allow their program or remove \"fs-overlay\".\n";
         } else {
             s += "#\n# fs-overlay left out: an overlay was mounted inside a user namespace while\n\
@@ -566,7 +566,7 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
     if !kernel.is_empty() {
         let _ = writeln!(
             s,
-            "\nRequests by kernel threads (no allow rule can name them; ADR 0005)"
+            "\nRequests by kernel threads (no allow rule can name them; approve them as kernel pairs)"
         );
         for k in &kernel {
             let _ = writeln!(
@@ -584,7 +584,7 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
 
     let stages = learner.stage_observations();
     if !stages.is_empty() {
-        let _ = writeln!(s, "\nModule loads and usermode-helper execs (ADR 0005)");
+        let _ = writeln!(s, "\nModule loads and usermode-helper execs");
         for o in &stages {
             let _ = writeln!(
                 s,

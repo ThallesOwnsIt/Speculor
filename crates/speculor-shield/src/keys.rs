@@ -3,7 +3,7 @@
 //! the same bytes under another algorithm.
 //!
 //! Secret keys in files are for development and tests; real roles keep
-//! theirs on hardware tokens (D25), and `speculor-sign` takes signatures
+//! theirs on hardware tokens, and `speculor-sign` takes signatures
 //! from an external command for those.
 
 use std::io::{Read, Write};

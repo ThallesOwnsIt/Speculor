@@ -33,13 +33,13 @@ fi
 
 as_root install -D -m0755 target/release/speculor "$BIN"
 as_root install -D -m0644 packaging/systemd/speculor.service "$UNITS/speculor.service"
-# Learning moved into speculor.service (D23); it keeps the same state file.
+# Learning moved into speculor.service; it keeps the same state file.
 if [[ -e "$UNITS/speculor-learn.service" ]]; then
   as_root systemctl disable --now speculor-learn.service 2>/dev/null || true
   as_root rm -f "$UNITS/speculor-learn.service"
   echo "Removed speculor-learn.service: speculor.service learns now, continuing from $STATE."
 fi
-# The root of trust shields are checked against (ADR 0010), once the key
+# The root of trust shields are checked against, once the key
 # ceremony has made one; until then no shield can be imported.
 if [[ -f packaging/trust/root.json ]]; then
   as_root install -D -m0644 packaging/trust/root.json /usr/share/speculor/root.json

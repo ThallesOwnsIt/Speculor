@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Counts the bugs syzbot found in each surface of the catalogue (ADR 0008).
+"""Counts the bugs syzbot found in each surface of the catalogue.
 
 syzbot (syzkaller.appspot.com) is the kernel's continuous fuzzer. Its public
 lists of upstream bugs, open and fixed, give each bug a title, subsystem
@@ -14,7 +14,7 @@ Usage:
                                                 # pages saved earlier in D
   scripts/syzbot-snapshot.py --as-of 2024-01-01 --out /tmp/x.toml
                                                 # only bugs reported by then
-                                                # (blind backtest, ADR 0008)
+                                                # (blind backtest)
   ... --dump-bugs bugs.tsv                      # also every bug, one per line
 
 Only the standard library; Python 3.11 or newer (tomllib).

@@ -4,20 +4,57 @@
 # better it learns). An upgrade restarts it: systemd keeps the programs
 # attached meanwhile (the new process attaches its own before the old go).
 set -e
+
+# Waits until systemd holds none of speculor's programs (it may close them a
+# moment after a stop returns).
+wait_released() {
+  i=0
+  while [ "$i" -lt 50 ]; do
+    n=$(systemctl show -p NFileDescriptorStore --value speculor.service 2>/dev/null || echo 0)
+    [ "${n:-0}" = 0 ] && return 0
+    sleep 0.2
+    i=$((i + 1))
+  done
+}
+
+# An install made from the source tree (scripts/install.sh) shadows this
+# package: its unit in /etc wins over the package's, and /usr/local/sbin
+# comes first in PATH. It is moved aside, in a safe order: the service is
+# stopped first (everything detaches), then the files go. What was learned
+# and the policy are kept: they live in the same places.
+migrate_manual() {
+  unit=/etc/systemd/system/speculor.service
+  bin=/usr/local/sbin/speculor
+  moved=""
+  if [ -f "$unit" ] && grep -q '/usr/local/sbin/speculor' "$unit"; then
+    if [ -d /run/systemd/system ]; then
+      systemctl stop speculor.service 2>/dev/null || true
+      wait_released
+    fi
+    mv "$unit" "$unit.manual-install.bak"
+    rm -f /etc/systemd/system/basic.target.wants/speculor.service
+    moved="$moved $unit"
+  fi
+  if [ -f /etc/systemd/system/speculor-learn.service ]; then
+    [ -d /run/systemd/system ] && systemctl disable --now speculor-learn.service 2>/dev/null || true
+    mv /etc/systemd/system/speculor-learn.service /etc/systemd/system/speculor-learn.service.manual-install.bak
+    moved="$moved /etc/systemd/system/speculor-learn.service"
+  fi
+  if [ -x "$bin" ] && "$bin" --version 2>/dev/null | grep -q '^speculor '; then
+    mv "$bin" "$bin.manual-install.bak"
+    moved="$moved $bin"
+  fi
+  if [ -n "$moved" ]; then
+    echo "speculor: moved an earlier install from the source tree aside (renamed *.manual-install.bak):$moved" >&2
+    echo "speculor: what it learned and the policy are kept; this package's service takes over" >&2
+  fi
+}
+
 case "$1" in
   configure)
     install -d -m 0755 /etc/speculor
     install -d -m 0700 /var/lib/speculor
-    # A manual install (scripts/install.sh) shadows this package: its unit in
-    # /etc wins over the package's, and /usr/local/sbin comes first in PATH.
-    old=""
-    [ -e /etc/systemd/system/speculor.service ] && old="$old /etc/systemd/system/speculor.service"
-    [ -e /usr/local/sbin/speculor ] && old="$old /usr/local/sbin/speculor"
-    if [ -n "$old" ]; then
-      echo "speculor: an earlier manual install is still here:$old" >&2
-      echo "speculor: it overrides this package; remove it (what was learned and your policy stay):" >&2
-      echo "speculor:   sudo rm -f$old && sudo systemctl daemon-reload && sudo systemctl restart speculor" >&2
-    fi
+    migrate_manual
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
       if [ -z "$2" ]; then
@@ -30,13 +67,12 @@ case "$1" in
     if [ -z "$2" ]; then
       cat <<'STEPS'
 
-Speculor is installed and learning: it denies nothing until a policy exists.
+speculor is installed. It only learns until a policy exists: nothing is denied.
   sudo speculor status                      what it does now
-  sudo less /var/lib/speculor/learned.toml  candidates, rewritten every minute
-Let it see a reboot and the host's usual work before writing a policy
-(the guide for analysts has the next steps).
+  sudo less /var/lib/speculor/learned.toml  candidate policy, rewritten every minute
+  sudo speculor report                      one file with what is needed to report a problem
 STEPS
-      [ -e /usr/share/speculor/root.json ] || echo "Note: this build carries no trust anchor; shields cannot be imported." >&2
+      [ -e /usr/share/speculor/root.json ] || echo "Note: this build carries no root of trust; shields cannot be imported." >&2
     fi
     ;;
 esac

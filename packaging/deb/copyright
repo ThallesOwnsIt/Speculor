@@ -1,5 +1,37 @@
-Speculor
-Copyright (c) 2026 the Speculor author. All rights reserved.
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: speculor
+Upstream-Contact: Thalles Luan <https://github.com/ThallesOwnsIt>
+Source: https://github.com/ThallesOwnsIt/Speculor
 
-Pre-release build for evaluation by invited analysts. No license is granted
-beyond running it on hosts used for that evaluation; terms to follow.
+Files: *
+Copyright: 2026 Thalles Luan
+License: AGPL-3.0-only
+ The full text is in /usr/share/doc/speculor/LICENSE.
+ The corresponding source of this build is at the Source URL above.
+
+Files: BPF programs inside /usr/sbin/speculor
+Copyright: 2026 Thalles Luan
+License: GPL-2.0-only or BSD-2-Clause
+ The programs loaded into the kernel. GPL-2.0: /usr/share/common-licenses/GPL-2.
+
+Files: libbpf, linked into /usr/sbin/speculor
+Copyright: the libbpf authors
+License: LGPL-2.1-only or BSD-2-Clause
+ Used under BSD-2-Clause. LGPL-2.1: /usr/share/common-licenses/LGPL-2.1.
+
+Files: libelf (elfutils), linked into /usr/sbin/speculor
+Copyright: the elfutils authors
+License: LGPL-3.0-or-later or GPL-2.0-or-later
+ Used under LGPL-3.0-or-later: /usr/share/common-licenses/LGPL-3. The source
+ of the whole program is available (Source above), so it can be relinked
+ against a modified libelf.
+
+Files: zlib, linked into /usr/sbin/speculor
+Copyright: Jean-loup Gailly and Mark Adler
+License: Zlib
+
+Files: Rust crates compiled into /usr/sbin/speculor
+Copyright: their authors
+License: MIT or Apache-2.0, BSD, ISC, Zlib, Unicode-3.0
+ Each crate and its license are listed in Cargo.lock and in the crates'
+ metadata in the source. Apache-2.0: /usr/share/common-licenses/Apache-2.0.

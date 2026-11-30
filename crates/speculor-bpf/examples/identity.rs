@@ -1,12 +1,11 @@
-//! Lab check for ADR 0004: the identity facts the kernel reports must match
+//! Lab check for executable identity: the facts the kernel reports must match
 //! what userspace computes.
 //!
 //! - executable key: (stat device, inode, generation), kernel vs userspace;
 //! - effective uid of a child dropped to 65534 with `setpriv`;
 //! - cgroup v2 id of a child moved into a test cgroup.
 //!
-//! Run as root. `docs/research/identity_kernel_check.sh` copies this binary
-//! to btrfs (two subvolumes), ext4 and tmpfs inside a VM and runs it from
+//! Run as root. `scripts/vm-identity.sh` copies this binary to btrfs (two subvolumes), ext4 and tmpfs inside a VM and runs it from
 //! each copy. Only canary events are used; no rule is ever set.
 
 use std::net::UdpSocket;
@@ -118,7 +117,7 @@ fn check_exe_key(guard: &mut Guard, exe: &Path, me: u32) {
         (None, Err(KeyError::NotEligible { fs, .. })) => line(
             "executable key: not eligible on both sides",
             "PASS",
-            &format!("{fs}: never matched by executable (ADR 0004)"),
+            &format!("{fs}: never matched by executable"),
         ),
         (kernel, user) => line(
             "executable key: eligibility agrees",

@@ -1,5 +1,5 @@
-# Kernel attack surfaces that Speculor cuts, measures or plans to cut
-# (ADR 0008). First pass, reviewed with the owner before any cut depends on
+# Kernel attack surfaces that Speculor cuts, measures or plans to cut.
+# First pass, reviewed with the owner before any cut depends on
 # it. `posture` ranks the ones a host exposes; `scripts/syzbot-snapshot.py`
 # counts the bugs syzbot found in each (data/syzbot.toml).
 #

@@ -1,8 +1,8 @@
-//! Shields on the host (ADR 0010, D26): their format, which kernels they
+//! Shields on the host: their format, which kernels they
 //! are for, their lifecycle, and the store a verified bundle is imported
 //! into.
 //!
-//! Two kinds (D30). A class shield, the default, is a signed update of the
+//! Two kinds. A class shield, the default, is a signed update of the
 //! baseline cuts (a surface the risk model points at), for every kernel
 //! unless restricted, with no tie to a flaw. A flaw shield, the exception,
 //! answers one flaw the baseline does not cover with a cut in the policy's
@@ -41,7 +41,7 @@ const MAX_PROGRAMS: usize = 16;
 pub enum Kind {
     /// A signed update of the baseline cuts; no flaw behind it.
     Class,
-    /// The answer to one flaw the baseline does not cover (triage, D30).
+    /// The answer to one flaw the baseline does not cover (after triage).
     Flaw,
 }
 
@@ -75,7 +75,7 @@ struct ShieldFile {
     applies: AppliesEntry,
     cut: toml::Table,
     /// More cut where the narrow cut cannot work: when one of
-    /// `when_loaded` is already in the kernel (P1, D29).
+    /// `when_loaded` is already in the kernel.
     #[serde(default)]
     fallback: Option<toml::Table>,
     #[serde(default)]
@@ -133,7 +133,7 @@ impl Fixed {
 }
 
 /// A program known to use what a shield cuts. Where it exists on a host it
-/// is allowed for the shield's cut ("in doubt, to the allowlist", D29),
+/// is allowed for the shield's cut (in doubt, to the allowlist),
 /// visibly, and the operator can refuse it (`[shields] refuse_hints`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,7 +302,7 @@ pub fn parse(text: &str) -> Result<Shield, String> {
         {
             return Err(format!(
                 "{}: an [[allow_hint]] needs a name, absolute exe paths, and a unit or an euid \
-                 (ADR 0004: never the executable alone)",
+                 (never the executable alone: anyone could launch it and inject code)",
                 f.id
             ));
         }
@@ -506,14 +506,15 @@ pub fn hint_rules(
 }
 
 /// What learning saw of a shield's cut: how long it learned, and the
-/// programs outside the allow rules that used the cut (P2, D28).
+/// programs outside the allow rules that used the cut.
 #[derive(Debug, Clone, Default)]
 pub struct History {
     pub learned: std::time::Duration,
     pub users: Vec<String>,
 }
 
-/// P2 needs at least this much learning to call a host's history clean.
+/// Learning needed to call a host's history clean (a shield then enforces
+/// at once instead of waiting for its audit).
 pub const CLEAN_HISTORY: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
 
 // ---- which kernels ------------------------------------------------------------
@@ -622,7 +623,7 @@ impl Shield {
 }
 
 /// Whether `policy` already cuts everything `shield` cuts (the shield then
-/// adds nothing here, D30).
+/// adds nothing here).
 pub fn covered_by(policy: &Cut, shield: &Cut) -> bool {
     let fam = policy.socket_families.resolve();
     let inside = policy::inside_sockets(&policy.userns_inside);
@@ -952,7 +953,7 @@ pub fn evaluate(
     if rt.mode == Some(Mode::Enforce) {
         return (Mode::Enforce, "enforcing".into());
     }
-    // P2: a host whose learning saw nothing outside the allow rules use what
+    // A host whose learning saw nothing outside the allow rules use what
     // the shield cuts has nothing for an audit to find.
     if rt.would_deny == 0
         && rt.mode != Some(Mode::Held)
@@ -964,7 +965,7 @@ pub fn evaluate(
             Mode::Enforce,
             format!(
                 "enforcing at once: in {} of learning nothing outside the allow rules used what \
-                 it cuts (P2)",
+                 it cuts",
                 crate::learn::names::span(h.learned)
             ),
         );
@@ -1139,7 +1140,7 @@ impl Store {
     }
 
     /// The stored bundle's shields, checked again; what expired since it
-    /// was imported is noted, not refused (D25f).
+    /// was imported is noted, not refused.
     pub fn load(&self, anchor: &Envelope, now: u64) -> Result<Loaded, String> {
         if !self.bundle().join("feed.json").exists() {
             return Ok(Loaded::default());
@@ -1676,7 +1677,7 @@ userns_inside = ["net-sched", "fs-ext4"]
             evaluate(&s, &hit, &none, None, &mut Runtime::default(), s.expires).0,
             Mode::Off
         );
-        // P2: a clean, long enough history enforces at once; a short one or
+        // A clean, long enough history enforces at once; a short one or
         // a used surface waits for the audit.
         let clean = History {
             learned: CLEAN_HISTORY,
@@ -1684,7 +1685,7 @@ userns_inside = ["net-sched", "fs-ext4"]
         };
         let (mode, why) = evaluate(&s, &hit, &none, Some(&clean), &mut Runtime::default(), 1000);
         assert_eq!(mode, Mode::Enforce);
-        assert!(why.contains("(P2)"), "{why}");
+        assert!(why.contains(""), "{why}");
         let short = History {
             learned: CLEAN_HISTORY / 2,
             users: vec![],

@@ -4,7 +4,7 @@
 //! renaming it over the old one; systemd restarts a unit by removing its
 //! cgroup directory and creating a new one. Both show up as inotify events on
 //! the parent directory, so watching the parents of allowlisted paths and
-//! cgroups is enough to notice them (ADR 0004).
+//! cgroups is enough to notice them.
 
 // inotify and poll have no std wrappers. Every call is checked, and reads
 // go into a buffer owned here.

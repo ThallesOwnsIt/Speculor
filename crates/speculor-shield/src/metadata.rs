@@ -1,4 +1,4 @@
-//! The three signed documents (D25) and the checks each must pass on its
+//! The three signed documents and the checks each must pass on its
 //! own. How they chain together is in [`crate::trust`].
 
 use std::collections::BTreeMap;

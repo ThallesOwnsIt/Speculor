@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the identity facts of ADR 0004 as root inside a virtme-ng VM: the
+# Checks the executable identity facts as root inside a virtme-ng VM: the
 # executable key the kernel reports must equal the one userspace computes,
 # and the effective uid and cgroup id must be right. The identity example is
 # copied to btrfs (two subvolumes, same inode numbers), ext4 and tmpfs, and
