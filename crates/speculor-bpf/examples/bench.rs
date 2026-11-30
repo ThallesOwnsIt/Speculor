@@ -106,6 +106,9 @@ fn main() {
         m
     };
     let netlink = measure(rounds, calls, || send_netlink(nl, &noop));
+    // An ioctl other than TIOCSETD: the line discipline program returns at
+    // its first compare. Every ioctl on the host pays this.
+    let ioctl = measure(rounds, calls, || fionread(fd));
     // socket_create for a family no cut covers, then close.
     let socket_inet = measure(rounds, calls / 4, || {
         drop(Socket::new(Domain::IPV4, Type::DGRAM, None));
@@ -114,5 +117,13 @@ fn main() {
     println!("setsockopt SOL_IP/IP_TTL           {sol_ip:8.1} ns");
     println!("setsockopt SOL_TCP/TCP_NODELAY     {tcp_nodelay:8.1} ns");
     println!("netlink send NLMSG_NOOP (route)    {netlink:8.1} ns");
+    println!("ioctl FIONREAD (socket)            {ioctl:8.1} ns");
     println!("socket AF_INET + close             {socket_inet:8.1} ns");
+}
+
+#[allow(unsafe_code)]
+fn fionread(fd: std::os::fd::RawFd) {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int into `n`.
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) };
 }

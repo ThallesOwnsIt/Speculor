@@ -26,6 +26,8 @@
 //! userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched",
 //!                  "fs-host-only", "fs-cgroup"]
 //!                              # cut inside user namespaces
+//! socket_protocols = ["sctp", "dccp"]  # transports cut for everyone (IPv4, IPv6)
+//! tty_ldisc = true             # setting a terminal's line discipline (TIOCSETD)
 //! socket_options = ["tcp-ulp"] # cut for everyone: TCP upper-layer protocols,
 //!                              # kTLS above all
 //! module_autoload = true       # the module autoload request matrix
@@ -84,7 +86,11 @@ struct ShieldCutEntry {
     #[serde(default)]
     userns_inside: Vec<String>,
     #[serde(default)]
+    socket_protocols: Vec<String>,
+    #[serde(default)]
     socket_options: Vec<String>,
+    #[serde(default)]
+    tty_ldisc: bool,
     #[serde(default)]
     blocked_modules: Vec<String>,
 }
@@ -99,7 +105,11 @@ struct CutEntry {
     #[serde(default)]
     userns_inside: Vec<String>,
     #[serde(default)]
+    socket_protocols: Vec<String>,
+    #[serde(default)]
     socket_options: Vec<String>,
+    #[serde(default)]
+    tty_ldisc: bool,
     #[serde(default)]
     module_autoload: bool,
     #[serde(default)]
@@ -191,6 +201,62 @@ pub const XTABLES_SOCKOPTS: [(i32, i32, &str); 8] = [
     (41, 64, "IP6T_SO_SET_REPLACE"),
     (41, 65, "IP6T_SO_SET_ADD_COUNTERS"),
 ];
+
+/// A transport protocol cut for everyone, over IPv4 and IPv6: the family
+/// stays open. Its module may already be loaded (at boot, or by root), and
+/// then the family cut cannot see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SocketProtocol {
+    /// SCTP: telecom signalling (Diameter, SIGTRAN), some cluster software.
+    Sctp,
+    /// DCCP: practically unused; gone from recent kernels.
+    Dccp,
+}
+
+impl SocketProtocol {
+    pub const ALL: [Self; 2] = [Self::Sctp, Self::Dccp];
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.name() == s)
+            .ok_or_else(|| format!("cut.socket_protocols: {s:?} is not \"sctp\" or \"dccp\""))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sctp => "sctp",
+            Self::Dccp => "dccp",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Sctp => "SCTP over IPv4 and IPv6",
+            Self::Dccp => "DCCP over IPv4 and IPv6",
+        }
+    }
+
+    /// `(family, protocol)` pairs: AF_INET and AF_INET6.
+    pub fn pairs(self) -> Vec<(u32, i32)> {
+        let p = match self {
+            Self::Sctp => 132,
+            Self::Dccp => 33,
+        };
+        vec![(2, p), (10, p)]
+    }
+}
+
+/// Every `(family, protocol)` the protocols cut.
+pub fn protocol_pairs(protocols: &[SocketProtocol]) -> Vec<(u32, i32)> {
+    protocols.iter().flat_map(|p| p.pairs()).collect()
+}
+
+/// IPv4 or IPv6: the families whose sockets are named with their transport
+/// protocol (cuts inside user namespaces name netlink protocols only).
+pub fn is_inet(family: u32) -> bool {
+    family == 2 || family == 10
+}
 
 /// A socket option cut for everyone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -493,8 +559,14 @@ pub struct Cut {
     pub userns: bool,
     /// Socket operations denied to callers inside a user namespace.
     pub userns_inside: Vec<UsernsOp>,
+    /// Transport protocols denied to everyone (the family stays open).
+    pub socket_protocols: Vec<SocketProtocol>,
     /// Socket options denied to everyone.
     pub socket_options: Vec<SocketOption>,
+    /// Setting a terminal's line discipline (TIOCSETD), denied to everyone:
+    /// whatever discipline is asked for, since the kernel reads the number
+    /// after the check.
+    pub tty_ldisc: bool,
     /// The request matrix for module autoload.
     pub module_autoload: bool,
     pub risky_modules: Vec<String>,
@@ -510,7 +582,9 @@ impl Cut {
             socket_families: Families::None,
             userns: false,
             userns_inside: Vec::new(),
+            socket_protocols: Vec::new(),
             socket_options: Vec::new(),
+            tty_ldisc: false,
             module_autoload: false,
             risky_modules: Vec::new(),
             blocked_modules: Vec::new(),
@@ -524,7 +598,9 @@ impl Cut {
         self.socket_families.resolve().is_empty()
             && !self.userns
             && self.userns_inside.is_empty()
+            && self.socket_protocols.is_empty()
             && self.socket_options.is_empty()
+            && !self.tty_ldisc
             && !self.module_autoload
             && self.blocked_modules.is_empty()
             && !self.module_integrity
@@ -603,7 +679,9 @@ pub fn parse_shield_cut(table: toml::Table) -> Result<Cut, String> {
         socket_families: Some(FamiliesEntry::List(c.socket_families)),
         userns: c.userns,
         userns_inside: c.userns_inside,
+        socket_protocols: c.socket_protocols,
         socket_options: c.socket_options,
+        tty_ldisc: c.tty_ldisc,
         module_autoload: false,
         risky_modules: Vec::new(),
         blocked_modules: c.blocked_modules,
@@ -671,11 +749,20 @@ fn cut_from(c: CutEntry) -> Result<Cut, String> {
             socket_options.push(o);
         }
     }
+    let mut socket_protocols = Vec::new();
+    for s in &c.socket_protocols {
+        let p = SocketProtocol::parse(s)?;
+        if !socket_protocols.contains(&p) {
+            socket_protocols.push(p);
+        }
+    }
     Ok(Cut {
         socket_families,
         userns: c.userns,
         userns_inside,
+        socket_protocols,
         socket_options,
+        tty_ldisc: c.tty_ldisc,
         module_autoload: c.module_autoload,
         risky_modules: c.risky_modules,
         blocked_modules: c.blocked_modules,
@@ -870,14 +957,21 @@ pub fn render_cut(cut: &Cut) -> String {
         .iter()
         .map(|o| o.name().to_string())
         .collect();
+    let protocols: Vec<String> = cut
+        .socket_protocols
+        .iter()
+        .map(|p| p.name().to_string())
+        .collect();
     format!(
         "[cut]\nsocket_families = {families}\nuserns = {}\nuserns_inside = [{}]\n\
-         socket_options = [{}]\n\
+         socket_protocols = [{}]\nsocket_options = [{}]\ntty_ldisc = {}\n\
          module_autoload = {}\nrisky_modules = [{}]\nblocked_modules = [{}]\n\
          module_integrity = {}\nexecutor = {}\n",
         cut.userns,
         list(&inside),
+        list(&protocols),
         list(&options),
+        cut.tty_ldisc,
         cut.module_autoload,
         list(&cut.risky_modules),
         list(&cut.blocked_modules),
@@ -1209,6 +1303,30 @@ mod tests {
     }
 
     #[test]
+    fn transport_protocols_cut_for_everyone_and_their_rules() {
+        let pol = parse_policy(
+            "[cut]\nsocket_protocols = [\"sctp\", \"dccp\", \"sctp\"]\n\
+             [[allow]]\nhook = \"socket_create\"\nfamily = 2\nprotocol = 132\n\
+             exe = \"/usr/bin/x\"\neuid = 0\n",
+        )
+        .unwrap();
+        let cut = pol.cut.unwrap();
+        assert_eq!(
+            cut.socket_protocols,
+            vec![SocketProtocol::Sctp, SocketProtocol::Dccp]
+        );
+        assert_eq!(
+            protocol_pairs(&cut.socket_protocols),
+            vec![(2, 132), (10, 132), (2, 33), (10, 33)]
+        );
+        assert!(!cut.is_empty());
+        assert_eq!(pol.allow[0].protocol, Some(132));
+        let err = parse_policy("[cut]\nsocket_protocols = [\"tcp\"]\n").unwrap_err();
+        assert!(err.contains("not \"sctp\" or \"dccp\""), "{err}");
+        assert!(is_inet(2) && is_inet(10) && !is_inet(16));
+    }
+
+    #[test]
     fn socket_options_and_option_rules() {
         let p = parse_policy(
             "[cut]\nsocket_options = [\"tcp-ulp\", \"tcp-ulp\"]\n\
@@ -1254,6 +1372,8 @@ mod tests {
                     protocol: None,
                 },
             ],
+            socket_protocols: vec![SocketProtocol::Sctp, SocketProtocol::Dccp],
+            tty_ldisc: true,
             socket_options: vec![SocketOption::TcpUlp],
             module_autoload: true,
             risky_modules: vec!["net-pf-38".into(), "crypto-*".into()],

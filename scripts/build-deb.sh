@@ -6,6 +6,10 @@
 #
 #   scripts/build-deb.sh [--out DIR] [--revision N] [--no-anchor]
 #
+# Every package handed to a host needs a higher --revision than the last one
+# (or a new version): apt keeps an installed package of the same version and
+# silently skips the new file.
+#
 # libbpf, libelf and zlib are linked in (feature speculor-bpf/static), so
 # the package depends on libc6 alone. It carries the trust anchor
 # packaging/trust/root.json (the production root, from the key ceremony);

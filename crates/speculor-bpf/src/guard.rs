@@ -62,10 +62,14 @@ pub enum Hook {
     /// Netlink messages: traffic control configuration on a network owned by
     /// a user namespace.
     NetlinkSend,
+    /// ioctls: setting a terminal's line discipline (TIOCSETD), for
+    /// everyone. Also attached to the 32-bit ioctl hook where the kernel has
+    /// one.
+    FileIoctl,
 }
 
 impl Hook {
-    pub const ALL: [Hook; 8] = [
+    pub const ALL: [Hook; 9] = [
         Hook::SocketCreate,
         Hook::UsernsCreate,
         Hook::KernelModuleRequest,
@@ -74,6 +78,7 @@ impl Hook {
         Hook::SocketSetsockopt,
         Hook::FsContextParseParam,
         Hook::NetlinkSend,
+        Hook::FileIoctl,
     ];
 
     pub fn name(self) -> &'static str {
@@ -86,6 +91,7 @@ impl Hook {
             Hook::SocketSetsockopt => "socket_setsockopt",
             Hook::FsContextParseParam => "fs_context_parse_param",
             Hook::NetlinkSend => "netlink_send",
+            Hook::FileIoctl => "file_ioctl",
         }
     }
 
@@ -99,6 +105,7 @@ impl Hook {
                 | Hook::SocketSetsockopt
                 | Hook::FsContextParseParam
                 | Hook::NetlinkSend
+                | Hook::FileIoctl
         )
     }
 
@@ -112,6 +119,7 @@ impl Hook {
             Hook::SocketSetsockopt => 6,
             Hook::FsContextParseParam => 7,
             Hook::NetlinkSend => 8,
+            Hook::FileIoctl => 9,
         }
     }
 
@@ -138,6 +146,8 @@ impl Hook {
             (Hook::FsContextParseParam, Tier::T1b) => "security_fs_context_parse_param",
             (Hook::NetlinkSend, Tier::T1) => "bpf_lsm_netlink_send",
             (Hook::NetlinkSend, Tier::T1b) => "security_netlink_send",
+            (Hook::FileIoctl, Tier::T1) => "bpf_lsm_file_ioctl",
+            (Hook::FileIoctl, Tier::T1b) => "security_file_ioctl",
         }
     }
 
@@ -265,6 +275,8 @@ pub const REASON_HOSTFS: u8 = 16;
 pub const USERNS_ANY_PROTOCOL: i32 = -1;
 /// Entries the `userns_inside` map holds.
 pub const USERNS_INSIDE_MAX: usize = 64;
+/// Entries the `socket_protocols` map holds.
+pub const SOCKET_PROTOCOLS_MAX: usize = 32;
 /// Entries the `userns_sockopt` map holds.
 pub const USERNS_SOCKOPT_MAX: usize = 32;
 /// Entries the `userns_fs` map holds.
@@ -542,6 +554,7 @@ impl GuardEvent {
                     | Hook::SocketSetsockopt
                     | Hook::FsContextParseParam
                     | Hook::NetlinkSend
+                    | Hook::FileIoctl
             )
         {
             return None;
@@ -681,6 +694,9 @@ impl AllowRule {
             }
             Hook::NetlinkSend if self.family.is_some() => {
                 return Err("netlink_send rules take no address family".into());
+            }
+            Hook::FileIoctl if self.family.is_some() => {
+                return Err("file_ioctl rules take no address family".into());
             }
             Hook::SocketSetsockopt => {
                 if let Some(o) = &self.module
@@ -848,6 +864,23 @@ pub fn hook_in_kernel(btf: &Btf<'_>, hook: Hook, tier: Tier) -> bool {
         .is_some_and(|t| t.kind() == BtfKind::Func)
 }
 
+/// The 32-bit ioctl hook `file_ioctl` also attaches to at `tier`.
+pub fn compat_ioctl_target(tier: Tier) -> &'static str {
+    match tier {
+        Tier::T1 => "bpf_lsm_file_ioctl_compat",
+        Tier::T1b => "security_file_ioctl_compat",
+    }
+}
+
+/// Whether the kernel has a separate hook for 32-bit ioctls (6.8 and
+/// later; before, they went through `file_ioctl` too).
+fn compat_ioctl_in_kernel(tier: Tier) -> bool {
+    Btf::from_vmlinux().ok().is_some_and(|btf| {
+        btf.type_by_name::<BtfType<'_>>(compat_ioctl_target(tier))
+            .is_some_and(|t| t.kind() == BtfKind::Func)
+    })
+}
+
 /// Result of a canary self-test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfTest {
@@ -897,6 +930,7 @@ impl Guard {
         let storage: &'static mut MaybeUninit<OpenObject> =
             Box::leak(Box::new(MaybeUninit::uninit()));
         let mut open = GuardSkelBuilder::default().open(storage)?;
+        let compat_tier;
         {
             let p = &mut open.progs;
             let s = tier_of(Hook::SocketCreate);
@@ -924,6 +958,15 @@ impl Guard {
             let n = tier_of(Hook::NetlinkSend);
             p.t1_netlink_send.set_autoload(n == Some(Tier::T1));
             p.t1b_netlink_send.set_autoload(n == Some(Tier::T1b));
+            let i = tier_of(Hook::FileIoctl);
+            p.t1_file_ioctl.set_autoload(i == Some(Tier::T1));
+            p.t1b_file_ioctl.set_autoload(i == Some(Tier::T1b));
+            let compat = i.filter(|t| compat_ioctl_in_kernel(*t));
+            p.t1_file_ioctl_compat
+                .set_autoload(compat == Some(Tier::T1));
+            p.t1b_file_ioctl_compat
+                .set_autoload(compat == Some(Tier::T1b));
+            compat_tier = compat;
         }
         let skel = open.load()?;
 
@@ -949,8 +992,19 @@ impl Guard {
                 (Hook::FsContextParseParam, Tier::T1b) => p.t1b_fs_param.attach_trace(),
                 (Hook::NetlinkSend, Tier::T1) => p.t1_netlink_send.attach_lsm(),
                 (Hook::NetlinkSend, Tier::T1b) => p.t1b_netlink_send.attach_trace(),
+                (Hook::FileIoctl, Tier::T1) => p.t1_file_ioctl.attach_lsm(),
+                (Hook::FileIoctl, Tier::T1b) => p.t1b_file_ioctl.attach_trace(),
             }?;
             links.push((hook, tier, link));
+            // The same program on the 32-bit ioctl hook, or a 32-bit
+            // process would get past it.
+            if hook == Hook::FileIoctl && compat_tier == Some(tier) {
+                let compat = match tier {
+                    Tier::T1 => p.t1_file_ioctl_compat.attach_lsm(),
+                    Tier::T1b => p.t1b_file_ioctl_compat.attach_trace(),
+                }?;
+                links.push((hook, tier, compat));
+            }
         }
 
         let (tx, events) = mpsc::channel();
@@ -981,9 +1035,16 @@ impl Guard {
         self.links.iter().map(|(_, _, l)| l.as_fd()).collect()
     }
 
-    /// Hooks and tiers currently attached.
+    /// Hooks and tiers currently attached (a hook on two kernel functions
+    /// counts once).
     pub fn plan(&self) -> Vec<(Hook, Tier)> {
-        self.links.iter().map(|(h, t, _)| (*h, *t)).collect()
+        let mut v: Vec<(Hook, Tier)> = Vec::with_capacity(self.links.len());
+        for (h, t, _) in &self.links {
+            if !v.contains(&(*h, *t)) {
+                v.push((*h, *t));
+            }
+        }
+        v
     }
 
     fn write_scope(&self, target_tgid: u32, canary_tgid: u32) -> libbpf_rs::Result<()> {
@@ -1094,6 +1155,15 @@ impl Guard {
     /// Cuts traffic control configuration (rtnetlink qdisc, class, filter,
     /// action and chain changes) on networks owned by a user namespace, or
     /// stops cutting it ([`Action::None`]).
+    /// Cuts setting a terminal's line discipline (TIOCSETD) for everyone,
+    /// or stops cutting it ([`Action::None`]).
+    pub fn set_ldisc(&self, action: Action) -> libbpf_rs::Result<()> {
+        self.skel
+            .maps
+            .ldisc_cut
+            .update(&0u32.to_ne_bytes(), &[action as u8], MapFlags::ANY)
+    }
+
     pub fn set_netsched(&self, action: Action) -> libbpf_rs::Result<()> {
         self.skel
             .maps
@@ -1160,6 +1230,58 @@ impl Guard {
             self.skel
                 .maps
                 .userns_families
+                .update(&f.to_ne_bytes(), &[on], MapFlags::ANY)?;
+        }
+        for k in stale {
+            map.delete(&k)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the transport protocols cut for everyone, as `(family,
+    /// protocol)` with the protocol an IPv4 or IPv6 socket gets (a
+    /// `SOCK_SEQPACKET` socket with protocol 0 is SCTP). [`Action::None`]
+    /// entries are left out; an empty list cuts nothing.
+    pub fn set_socket_protocols(&self, ops: &[((u32, i32), Action)]) -> libbpf_rs::Result<()> {
+        let ops: Vec<((u32, i32), Action)> = ops
+            .iter()
+            .copied()
+            .filter(|(_, a)| *a != Action::None)
+            .collect();
+        if ops.len() > SOCKET_PROTOCOLS_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("more than {SOCKET_PROTOCOLS_MAX} transport protocols cut"),
+            )
+            .into());
+        }
+        let mut wanted = Vec::with_capacity(ops.len());
+        for &((family, protocol), action) in &ops {
+            if family >= MAX_FAMILY || protocol < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("bad transport protocol {family}/{protocol}"),
+                )
+                .into());
+            }
+            wanted.push((userns_op_key(family, Some(protocol)).to_vec(), action));
+        }
+        let map = &self.skel.maps.socket_protocols;
+        // Entries are added before their family is flagged and removed after
+        // it is cleared: a flagged family always has its entries.
+        let families: Vec<u32> = ops.iter().map(|((f, _), _)| *f).collect();
+        let stale: Vec<Vec<u8>> = map
+            .keys()
+            .filter(|k| !wanted.iter().any(|(w, _)| w == k))
+            .collect();
+        for (k, a) in &wanted {
+            map.update(k, &[*a as u8], MapFlags::ANY)?;
+        }
+        for f in 0..MAX_FAMILY {
+            let on = u8::from(families.contains(&f));
+            self.skel
+                .maps
+                .protocol_families
                 .update(&f.to_ne_bytes(), &[on], MapFlags::ANY)?;
         }
         for k in stale {
@@ -1434,6 +1556,7 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
             .and_then(|s| s.set_ttl(64))
             .map_err(|e| format!("cannot set IP_TTL on a UDP socket: {e}")),
         Hook::NetlinkSend => netlink_noop(),
+        Hook::FileIoctl => tiocsetd_n_tty(),
         Hook::KernelModuleRequest => fsopen_missing_filesystem(),
         Hook::KernelReadFile => finit_module_not_a_module(),
         Hook::BprmCheck => {
@@ -1488,6 +1611,35 @@ fn fsopen_missing_filesystem() -> Result<(), String> {
         return Err(
             "a filesystem called speculorcanary exists; cannot exercise module requests".into(),
         );
+    }
+    Ok(())
+}
+
+/// Sets N_TTY, the line discipline every terminal starts with, on a new
+/// pseudo-terminal: it changes nothing, and the hook sees TIOCSETD first.
+#[allow(unsafe_code)]
+fn tiocsetd_n_tty() -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: plain syscalls on a descriptor this function owns.
+    unsafe {
+        let fd = libc::open(
+            c"/dev/ptmx".as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(format!(
+                "cannot open /dev/ptmx: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let n_tty: libc::c_int = 0;
+        if libc::ioctl(fd.as_raw_fd(), libc::TIOCSETD, &raw const n_tty) != 0 {
+            return Err(format!(
+                "TIOCSETD N_TTY on a pseudo-terminal failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
     }
     Ok(())
 }
@@ -1933,7 +2085,7 @@ mod tests {
     fn rejects_short_or_unknown_events() {
         assert_eq!(GuardEvent::parse(&[0u8; EVENT_SIZE - 1]), None);
         assert_eq!(GuardEvent::parse(&sample(9, 1, 1)), None);
-        assert_eq!(GuardEvent::parse(&sample(1, 9, 1)), None);
+        assert_eq!(GuardEvent::parse(&sample(1, 10, 1)), None);
         assert_eq!(GuardEvent::parse(&sample(1, 1, 9)), None);
     }
 

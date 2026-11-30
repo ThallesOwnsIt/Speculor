@@ -241,6 +241,10 @@ fn run_forced(hook: Hook, tier: Tier, btf: Option<&libbpf_rs::btf::Btf<'_>>) -> 
             "traffic control refused on a user namespace's network",
             "needs a user and network namespace, so scripts/vm-userns.sh runs it",
         ),
+        Hook::FileIoctl => c.skip(
+            "setting a terminal's line discipline refused",
+            "scripts/vm-userns.sh runs it, with its allow rules",
+        ),
     }
     match guard.dropped() {
         Ok(0) => {}
@@ -504,6 +508,37 @@ fn modload_checks(guard: &mut Guard, c: &mut Checks) {
         );
     }
     let _ = guard.set_blocked_modules(&[]);
+
+    // A module whose name is longer than a path component the guard reads
+    // (31 bytes): blocked by its whole name, with only the block on.
+    match long_name_candidate() {
+        None => c.skip(
+            "shield: module with a long name blocked",
+            "no unloaded module with a name of 32 bytes or more in this tree",
+        ),
+        Some(long) => {
+            let _ = guard.set_load_policy(&gate(Action::None, Action::Deny));
+            let _ = guard.set_blocked_modules(&[(long.as_str(), Action::Deny)]);
+            let _ = modprobe(&long);
+            let events = decisions(guard, Hook::KernelReadFile);
+            c.check(
+                &format!(
+                    "shield: module with a long name blocked ({long}, {} bytes)",
+                    long.len()
+                ),
+                !module_loaded(&long)
+                    && events
+                        .iter()
+                        .any(|e| e.denied && e.reason & REASON_BLOCKED != 0 && e.module == long),
+                format!(
+                    "module names seen: {:?}",
+                    events.iter().map(|e| e.module.clone()).collect::<Vec<_>>()
+                ),
+            );
+            let _ = guard.set_blocked_modules(&[]);
+            let _ = guard.set_load_policy(&gate(Action::Deny, Action::Deny));
+        }
+    }
     // Where the module really lives decides what the gate must do: VM labs
     // on downloaded kernels serve modules from a tree the user owns.
     let file = Command::new("modinfo")
@@ -614,6 +649,23 @@ fn unshare_user() -> Result<(), String> {
 
 /// A TCP congestion-control algorithm that is available as a module but not
 /// registered yet, so selecting it makes the kernel request the module.
+/// An unloaded module of the running kernel whose name has 32 bytes or more
+/// (more than a path component the guard reads), the shortest such name.
+fn long_name_candidate() -> Option<String> {
+    let release = read_trimmed("/proc/sys/kernel/osrelease");
+    let index = ["/lib/modules", "/usr/lib/modules"]
+        .iter()
+        .find_map(|base| std::fs::read_to_string(format!("{base}/{release}/modules.dep")).ok())?;
+    index
+        .lines()
+        .filter_map(|l| {
+            let leaf = l.split(':').next()?.rsplit('/').next()?;
+            Some(leaf.split(".ko").next()?.replace('-', "_"))
+        })
+        .filter(|n| (32..56).contains(&n.len()) && !module_loaded(n))
+        .min_by_key(|n| (n.len(), n.clone()))
+}
+
 fn tcp_cc_candidate() -> Option<(String, String)> {
     let registered = read_trimmed("/proc/sys/net/ipv4/tcp_available_congestion_control");
     let release = read_trimmed("/proc/sys/kernel/osrelease");

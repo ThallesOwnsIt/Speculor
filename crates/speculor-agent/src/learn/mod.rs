@@ -39,6 +39,14 @@ pub const EVERYDAY_FAMILIES: [u32; 4] = [1, 2, 10, 16];
 /// How often the candidates file is rewritten during a session.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 
+/// ` for <surface>` when the catalogue knows what a module or a module
+/// request opens (`net-pf-2-proto-132-type-1` is SCTP), else nothing.
+fn surface_for(module: &str) -> String {
+    crate::posture::risk::module_surface(module)
+        .map(|s| format!(" for {}", s.title))
+        .unwrap_or_default()
+}
+
 /// An operation a shield could cut.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Operation {
@@ -61,6 +69,16 @@ impl Operation {
                 protocol: None,
                 module: Some(e.module.clone()),
                 in_userns: true,
+            };
+        }
+        if e.hook == Hook::FileIoctl {
+            // One operation, whatever discipline was asked for.
+            return Self {
+                hook: e.hook,
+                family: None,
+                protocol: None,
+                module: None,
+                in_userns: false,
             };
         }
         if e.hook == Hook::NetlinkSend {
@@ -87,10 +105,12 @@ impl Operation {
             };
         }
         let in_userns = e.hook == Hook::SocketCreate && e.reason & REASON_USERNS != 0;
+        // IPv4 and IPv6 sockets reach the program only for a transport cut.
+        let inet = e.hook == Hook::SocketCreate && crate::policy::is_inet(e.family as u32);
         Self {
             hook: e.hook,
             family: (e.hook == Hook::SocketCreate).then_some(e.family as u32),
-            protocol: in_userns.then_some(e.protocol),
+            protocol: (in_userns || inet).then_some(e.protocol),
             // The module requested or loaded, or the file a usermode helper
             // executes.
             module: (e.hook != Hook::SocketCreate && e.hook != Hook::UsernsCreate)
@@ -99,16 +119,18 @@ impl Operation {
         }
     }
 
-    /// The operation an allow rule covers. Learning proposes a protocol
-    /// only for sockets cut inside user namespaces; socket_setsockopt rules
-    /// are about user namespaces unless they name `tcp-ulp`.
+    /// The operation an allow rule covers. Learning proposes a protocol for
+    /// sockets cut inside user namespaces (netlink) and for transports cut
+    /// for everyone (IPv4, IPv6); socket_setsockopt rules are about user
+    /// namespaces unless they name `tcp-ulp`.
     pub fn of_spec(spec: &AllowSpec) -> Self {
         Self {
             hook: spec.hook,
             family: spec.family,
             protocol: spec.protocol,
             module: spec.module.clone(),
-            in_userns: spec.protocol.is_some()
+            in_userns: (spec.protocol.is_some()
+                && !spec.family.is_some_and(crate::policy::is_inet))
                 || spec.hook == Hook::FsContextParseParam
                 || spec.hook == Hook::NetlinkSend
                 || (spec.hook == Hook::SocketSetsockopt
@@ -125,13 +147,16 @@ impl Operation {
             (Hook::SocketCreate, Some(f), _) => {
                 format!("socket_create {}", names::socket_name(f, self.protocol))
             }
-            (Hook::KernelModuleRequest, _, Some(m)) => format!("kernel_module_request {m}"),
-            (Hook::KernelReadFile, _, Some(m)) => format!("module load {m}"),
+            (Hook::KernelModuleRequest, _, Some(m)) => {
+                format!("kernel_module_request {m}{}", surface_for(m))
+            }
+            (Hook::KernelReadFile, _, Some(m)) => format!("module load {m}{}", surface_for(m)),
             (Hook::BprmCheck, _, Some(f)) => format!("usermode-helper exec {f}"),
             (Hook::FsContextParseParam, _, Some(t)) => format!(
                 "mount {} inside a user namespace",
                 crate::policy::fs_name(t)
             ),
+            (Hook::FileIoctl, _, _) => "file_ioctl TIOCSETD (a terminal's line discipline)".into(),
             (Hook::NetlinkSend, _, _) => {
                 "netlink_send traffic control configuration on a network owned by a user namespace"
                     .into()
@@ -955,6 +980,11 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
                     g.set_userns_inside(&audit(crate::policy::inside_sockets(
                         &crate::policy::default_userns_inside(),
                     )))
+                })
+                .and_then(|()| {
+                    g.set_socket_protocols(&audit(crate::policy::protocol_pairs(
+                        &crate::policy::SocketProtocol::ALL,
+                    )))
                 }),
             Hook::SocketSetsockopt => g
                 .set_userns_sockopt(&audit(crate::policy::inside_sockopts(
@@ -981,6 +1011,7 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
             }
             Hook::UsernsCreate => g.set_userns(Action::Audit),
             Hook::NetlinkSend => g.set_netsched(Action::Audit),
+            Hook::FileIoctl => g.set_ldisc(Action::Audit),
             Hook::KernelModuleRequest => g.set_module_default(Action::Audit),
             Hook::KernelReadFile | Hook::BprmCheck => g.set_load_policy(&LoadPolicy::AUDIT),
         };

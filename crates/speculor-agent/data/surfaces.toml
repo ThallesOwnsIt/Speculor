@@ -16,6 +16,12 @@
 #   device       optional device node whose presence and mode decide reach.
 #   modules      kernel modules that implement it: posture reads their state
 #                (built in, loaded, loadable on demand, blocked, absent).
+#   aliases      names the kernel asks modprobe for when it needs those modules
+#                (net-pf-2-proto-132-type-1 starts with net-pf-2-proto-132);
+#                an alias ending in - or _ is a prefix. Decision lines, hints
+#                and the candidate policy say what a module request is for.
+#   used_by      who legitimately uses it, for the operator deciding whether
+#                to allow it.
 #   autoload     false when the kernel loads those modules on demand only for
 #                privileged callers: then "loadable" does not count as reach.
 #   cut          the policy line that cuts it; empty: not cuttable yet.
@@ -33,6 +39,8 @@ slug = "af_alg"
 title = "AF_ALG crypto sockets"
 reach = "anyone"
 modules = ["af_alg", "algif_aead", "algif_skcipher", "algif_hash", "algif_rng"]
+aliases = ["net-pf-38", "algif-"]
+used_by = "iwd (Wi-Fi), cryptsetup and systemd-cryptsetup for some ciphers, a few hardware tools"
 cut = 'socket_families = "rare"'
 subsystems = ["crypto"]
 note = "syzbot's crypto label covers all kernel crypto; from user space it is reached mostly through AF_ALG."
@@ -42,6 +50,8 @@ slug = "tipc"
 title = "TIPC sockets"
 reach = "anyone"
 modules = ["tipc"]
+aliases = ["net-pf-30"]
+used_by = "cluster messaging, mostly in telecom clusters"
 cut = 'socket_families = "rare"'
 subsystems = ["tipc"]
 
@@ -50,6 +60,8 @@ slug = "rds"
 title = "RDS sockets"
 reach = "anyone"
 modules = ["rds", "rds_tcp", "rds_rdma"]
+aliases = ["net-pf-21"]
+used_by = "Oracle RAC over InfiniBand"
 cut = 'socket_families = "rare"'
 subsystems = ["rds"]
 
@@ -58,7 +70,9 @@ slug = "sctp"
 title = "SCTP (over IPv4/IPv6)"
 reach = "anyone"
 modules = ["sctp"]
-cut = "module autoload matrix (while sctp is not loaded); no per-protocol cut yet"
+aliases = ["net-pf-2-proto-132", "net-pf-10-proto-132"]
+used_by = "telecom signalling (Diameter, SIGTRAN) and some cluster software"
+cut = "socket_protocols = [\"sctp\"]"
 subsystems = ["sctp"]
 
 [[surface]]
@@ -66,7 +80,9 @@ slug = "dccp"
 title = "DCCP (over IPv4/IPv6)"
 reach = "anyone"
 modules = ["dccp", "dccp_ipv4", "dccp_ipv6"]
-cut = "module autoload matrix (while dccp is not loaded); no per-protocol cut yet"
+aliases = ["net-pf-2-proto-33", "net-pf-10-proto-33"]
+used_by = "practically nothing; removed from recent kernels"
+cut = "socket_protocols = [\"dccp\"]"
 functions = ["dccp*"]
 functions_in = ["net"]
 note = "Removed from the kernel in 6.16."
@@ -76,6 +92,8 @@ slug = "can"
 title = "CAN sockets"
 reach = "anyone"
 modules = ["can", "can_raw", "can_bcm", "can_gw", "can_isotp", "can_j1939"]
+aliases = ["net-pf-29"]
+used_by = "CAN bus tools on vehicles and industrial hosts"
 cut = 'socket_families = "rare"'
 subsystems = ["can"]
 
@@ -84,6 +102,8 @@ slug = "bluetooth"
 title = "Bluetooth sockets"
 reach = "anyone"
 modules = ["bluetooth"]
+aliases = ["net-pf-31"]
+used_by = "Bluetooth daemons (bluetoothd) on desktops and devices"
 cut = 'socket_families = "rare"'
 subsystems = ["bluetooth"]
 note = "Most paths need a Bluetooth device; syzbot fuzzes them through a virtual one."
@@ -93,6 +113,8 @@ slug = "nfc"
 title = "NFC sockets"
 reach = "anyone"
 modules = ["nfc"]
+aliases = ["net-pf-39"]
+used_by = "NFC daemons (neard) on hosts with an NFC reader"
 cut = 'socket_families = "rare"'
 subsystems = ["nfc"]
 
@@ -101,6 +123,8 @@ slug = "x25"
 title = "X.25 sockets"
 reach = "anyone"
 modules = ["x25"]
+aliases = ["net-pf-9"]
+used_by = "legacy X.25 networks"
 cut = 'socket_families = "rare"'
 subsystems = ["x25"]
 
@@ -109,6 +133,8 @@ slug = "hamradio"
 title = "Amateur radio sockets (AX.25, NET/ROM, ROSE)"
 reach = "anyone"
 modules = ["ax25", "netrom", "rose"]
+aliases = ["net-pf-3", "net-pf-6", "net-pf-11"]
+used_by = "amateur radio packet networking"
 cut = 'socket_families = "rare"'
 functions = ["ax25*", "nr_*", "rose_*"]
 functions_in = ["net"]
@@ -118,6 +144,8 @@ slug = "smc"
 title = "SMC sockets"
 reach = "anyone"
 modules = ["smc"]
+aliases = ["net-pf-43"]
+used_by = "IBM SMC over RDMA, on mainframes and RDMA clusters"
 cut = 'socket_families = "rare"'
 subsystems = ["smc"]
 
@@ -126,6 +154,8 @@ slug = "atm"
 title = "ATM sockets"
 reach = "anyone"
 modules = ["atm"]
+aliases = ["net-pf-8", "net-pf-20"]
+used_by = "legacy ATM and DSL equipment"
 cut = 'socket_families = "rare"'
 subsystems = ["atm"]
 
@@ -134,6 +164,8 @@ slug = "pppox"
 title = "PPPoX sockets (PPPoE, L2TP, PPTP)"
 reach = "anyone"
 modules = ["pppox", "pppoe", "l2tp_ppp", "pptp"]
+aliases = ["net-pf-24"]
+used_by = "PPPoE, L2TP and PPTP clients and servers (pppd, xl2tpd)"
 cut = 'socket_families = "rare"'
 subsystems = ["ppp"]
 functions = ["pppoe*", "pppol2tp*", "l2tp*", "pptp*"]
@@ -144,6 +176,8 @@ slug = "llc"
 title = "LLC sockets"
 reach = "anyone"
 modules = ["llc2"]
+aliases = ["net-pf-26"]
+used_by = "legacy 802.2 LLC protocols"
 cut = 'socket_families = "rare"'
 functions = ["llc_*"]
 functions_in = ["net"]
@@ -153,6 +187,8 @@ slug = "appletalk"
 title = "AppleTalk sockets"
 reach = "anyone"
 modules = ["appletalk"]
+aliases = ["net-pf-5"]
+used_by = "legacy AppleTalk networks"
 cut = 'socket_families = "rare"'
 functions = ["atalk*", "aarp*"]
 functions_in = ["net"]
@@ -162,6 +198,8 @@ slug = "rxrpc"
 title = "RxRPC sockets"
 reach = "anyone"
 modules = ["rxrpc"]
+aliases = ["net-pf-33"]
+used_by = "the AFS network filesystem (kAFS)"
 cut = 'socket_families = "rare"'
 functions = ["rxrpc*"]
 note = "Also used by the in-kernel AFS client."
@@ -171,6 +209,8 @@ slug = "kcm"
 title = "KCM sockets"
 reach = "anyone"
 modules = ["kcm"]
+aliases = ["net-pf-41"]
+used_by = "a few message-based proxies"
 cut = 'socket_families = "rare"'
 functions = ["kcm_*"]
 functions_in = ["net"]
@@ -180,6 +220,8 @@ slug = "phonet"
 title = "Phonet sockets"
 reach = "anyone"
 modules = ["phonet", "pn_pep"]
+aliases = ["net-pf-35"]
+used_by = "Nokia and ST-Ericsson modems"
 cut = 'socket_families = "rare"'
 functions = ["pn_*", "phonet*", "pep_*"]
 functions_in = ["net"]
@@ -189,6 +231,8 @@ slug = "caif"
 title = "CAIF sockets"
 reach = "anyone"
 modules = ["caif_socket"]
+aliases = ["net-pf-37"]
+used_by = "ST-Ericsson modems"
 cut = 'socket_families = "rare"'
 functions = ["caif*", "cfpkt*", "cfserl*", "cfctrl*", "cfmuxl*"]
 functions_in = ["net"]
@@ -198,6 +242,8 @@ slug = "ieee802154"
 title = "IEEE 802.15.4 sockets"
 reach = "anyone"
 modules = ["ieee802154_socket"]
+aliases = ["net-pf-36"]
+used_by = "low-power wireless (6LoWPAN) gateways"
 cut = 'socket_families = "rare"'
 subsystems = ["wpan"]
 
@@ -206,6 +252,8 @@ slug = "qrtr"
 title = "Qualcomm IPC router sockets"
 reach = "anyone"
 modules = ["qrtr"]
+aliases = ["net-pf-42"]
+used_by = "Qualcomm modems and SoCs"
 cut = 'socket_families = "rare"'
 functions = ["qrtr*"]
 functions_in = ["net"]
@@ -215,6 +263,8 @@ slug = "vsock"
 title = "VSOCK sockets"
 reach = "anyone"
 modules = ["vsock", "vmw_vsock_virtio_transport", "vmw_vsock_vmci_transport", "hv_sock"]
+aliases = ["net-pf-40"]
+used_by = "VM guest agents (qemu-guest-agent, VMware tools) and micro-VM containers"
 cut = 'socket_families = "rare"'
 functions = ["vsock*", "virtio_transport*", "vmci_transport*", "hvs_*"]
 note = "Used inside virtual machines (guest agents; systemd can talk to its host over it)."
@@ -224,6 +274,8 @@ slug = "mctp"
 title = "MCTP sockets"
 reach = "anyone"
 modules = ["mctp"]
+aliases = ["net-pf-45"]
+used_by = "management controllers (BMC) on some servers"
 cut = 'socket_families = "rare"'
 functions = ["mctp*"]
 functions_in = ["net"]
@@ -235,6 +287,8 @@ slug = "packet"
 title = "Packet sockets (AF_PACKET)"
 reach = "userns"
 modules = ["af_packet"]
+aliases = ["net-pf-17"]
+used_by = "packet capture and DHCP clients (tcpdump, dhclient, systemd-networkd), container networking"
 cut = 'socket_families = "rare" (everyone), or userns_inside = ["17/*"]'
 functions = ["packet_*", "tpacket_*", "fanout_*"]
 functions_in = ["net"]
@@ -245,6 +299,8 @@ slug = "af_key"
 title = "PF_KEY sockets"
 reach = "userns"
 modules = ["af_key"]
+aliases = ["net-pf-15"]
+used_by = "old IPsec tools (racoon, setkey)"
 cut = 'socket_families = "rare"'
 functions = ["pfkey*"]
 functions_in = ["net"]
@@ -262,6 +318,8 @@ slug = "nfnetlink"
 title = "Netfilter over netlink (nf_tables, ipset, conntrack)"
 reach = "userns"
 modules = ["nf_tables", "nfnetlink"]
+aliases = ["net-pf-16-proto-12", "nfnetlink-subsys-", "nft-", "nfct-helper-"]
+used_by = "firewalls (nftables, firewalld, Docker, Kubernetes) and conntrack tools"
 cut = 'userns_inside = ["netlink-netfilter"]'
 subsystems = ["netfilter"]
 exclude = ["xtables"]
@@ -272,6 +330,8 @@ slug = "xtables"
 title = "Legacy netfilter tables (iptables, arptables, ebtables)"
 reach = "userns"
 modules = ["x_tables", "ip_tables", "ip6_tables", "arp_tables", "ebtables"]
+aliases = ["ipt_", "ip6t_", "xt_", "arpt_", "ebt_", "iptable_", "ip6table_", "arptable_", "ebtable_"]
+used_by = "iptables firewalls, Docker on older setups"
 cut = 'userns_inside = ["xtables"]'
 functions = ["xt_*", "ipt_*", "ip6t_*", "arpt_*", "ebt*", "*translate_table", "do_ipt_*", "do_ip6t_*", "do_arpt_*", "x_tables*", "compat_*table*"]
 functions_in = ["netfilter", "net"]
@@ -289,6 +349,8 @@ slug = "overlayfs"
 title = "overlayfs mounts"
 reach = "userns"
 modules = ["overlay"]
+aliases = ["fs-overlay"]
+used_by = "containers (Docker, podman, containerd)"
 cut = 'userns_inside = ["fs-overlay"]'
 subsystems = ["overlayfs"]
 note = "Rootless containers use it."
@@ -308,6 +370,8 @@ title = "FUSE mounts"
 reach = "anyone"
 device = "/dev/fuse"
 modules = ["fuse"]
+aliases = ["fs-fuse", "fs-fuseblk", "char-major-10-229"]
+used_by = "sshfs, rclone, AppImage, Flatpak"
 cut = 'userns_inside = ["fs-fuse"] (mounts from user namespaces only; fusermount mounts as root)'
 subsystems = ["fuse"]
 
@@ -316,6 +380,8 @@ slug = "ktls"
 title = "Kernel TLS (kTLS)"
 reach = "anyone"
 modules = ["tls"]
+aliases = ["tcp-ulp-tls"]
+used_by = "nginx and HAProxy with kTLS, NFS over TLS"
 autoload = false
 cut = 'socket_options = ["tcp-ulp"]'
 subsystems = ["tls"]
@@ -328,6 +394,8 @@ slug = "xfrm"
 title = "IPsec configuration (XFRM over netlink)"
 reach = "userns"
 modules = ["xfrm_user"]
+aliases = ["net-pf-16-proto-6", "xfrm-type-", "xfrm-mode-"]
+used_by = "IPsec VPNs (strongSwan, Libreswan)"
 cut = 'userns_inside = ["netlink-xfrm"]'
 functions = ["xfrm*", "__xfrm*", "esp_*", "esp4_*", "esp6_*", "espintcp*", "ipcomp*", "ah4_*", "ah6_*"]
 functions_in = ["net"]
@@ -338,6 +406,8 @@ slug = "net_sched"
 title = "Traffic control configuration (qdiscs, classes, filters)"
 reach = "userns"
 modules = ["sch_hfsc", "sch_qfq", "sch_netem", "sch_htb", "sch_drr", "sch_ets", "cls_u32", "cls_fw", "cls_route", "cls_flower", "act_mirred"]
+aliases = ["sch_", "cls_", "act_", "net-sch-", "net-cls-", "net-act-"]
+used_by = "traffic shaping (tc) and container networking (Kubernetes CNI plugins)"
 cut = ""
 functions = ["tc_*", "tcf_*", "__tcf_*", "qdisc_*", "__qdisc_*", "dev_qdisc*", "hfsc_*", "qfq_*", "netem_*", "htb_*", "cbq_*", "drr_*", "ets_*", "taprio_*", "cake_*", "fq_*", "fq_codel_*", "fq_pie_*", "sfq_*", "sfb_*", "choke_*", "multiq_*", "mqprio_*", "teql_*", "gred_*", "skbprio_*", "hhf_*", "u32_*", "route4_*", "tcindex_*", "rsvp_*", "fl_*", "mall_*", "cls_bpf*"]
 functions_in = ["net"]
@@ -392,7 +462,9 @@ slug = "ldisc"
 title = "Rare TTY line disciplines (HDLC, GSM 07.10)"
 reach = "anyone"
 modules = ["n_hdlc", "n_gsm"]
-cut = "module autoload matrix (while not loaded); no TIOCSETD cut yet"
+aliases = ["tty-ldisc-13", "tty-ldisc-21"]
+used_by = "synchronous serial cards (HDLC) and GSM modems"
+cut = "tty_ldisc = true"
 functions = ["n_hdlc*", "gsm_*", "gsmld_*", "gsm0_*", "gsm1_*"]
 
 [[surface]]

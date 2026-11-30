@@ -192,7 +192,10 @@ fn operations_describe_themselves() {
         module: Some("net-pf-38".into()),
         in_userns: false,
     };
-    assert_eq!(op.describe(), "kernel_module_request net-pf-38");
+    assert_eq!(
+        op.describe(),
+        "kernel_module_request net-pf-38 for AF_ALG crypto sockets"
+    );
     let op = Operation {
         hook: Hook::SocketCreate,
         family: Some(16),
@@ -753,4 +756,27 @@ fn call_chains_drop_addresses_no_symbol_covers() {
     let chain = call_chain(&[0xffff_ffff_8200_0000, 0xffff_ffff_8100_3010], &k);
     assert_eq!(chain, vec!["__sys_socket+0x10".to_string()]);
     assert!(call_chain(&[0x1234], &k).is_empty());
+}
+
+#[test]
+fn transport_rules_are_for_everyone_and_netlink_ones_inside_user_namespaces() {
+    let spec = |family, protocol| AllowSpec {
+        hook: Hook::SocketCreate,
+        family: Some(family),
+        protocol: Some(protocol),
+        module: None,
+        exe: Some("/usr/bin/x".into()),
+        service: None,
+        euid: Some(0),
+    };
+    let sctp = Operation::of_spec(&spec(2, 132));
+    assert!(!sctp.in_userns, "SCTP over IPv4 is cut for everyone");
+    assert_eq!(
+        sctp.describe(),
+        "socket_create AF_INET/IPPROTO_SCTP (2/132)"
+    );
+    assert!(
+        Operation::of_spec(&spec(16, 12)).in_userns,
+        "nf_tables is cut inside user namespaces"
+    );
 }

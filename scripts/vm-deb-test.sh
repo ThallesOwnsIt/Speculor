@@ -138,8 +138,27 @@ family = 38
 exe = "/usr/bin/true"
 unit = "speculor-test-missing.service"
 POLICY
-sudo systemctl reload speculor; sleep 2
+pid_l=$(systemctl show -p MainPID --value speculor)
+sudo systemctl reload speculor
+# Learning only, file_ioctl was attached; this policy leaves line disciplines
+# open, so speculor restarts without it. Wait for it to answer again.
+: > timeline.txt
+for _ in $(seq 1 60); do
+  echo "$(date +%T.%N | cut -c1-12) $(systemctl show -p SubState,MainPID,NRestarts,Result,Job speculor | tr '\n' ' ')" >> timeline.txt
+  # The old process answers "observing" for the moment before it exits:
+  # wait for the new one.
+  [[ "$(systemctl show -p MainPID --value speculor)" != "$pid_l" ]] \
+    && sudo speculor status 2>/dev/null | grep -q observing && break
+  sleep 0.5
+done
 check "observing (the package rehearses first)" sudo bash -c "speculor status | grep -q observing"
+check "a first policy without tty_ldisc restarted speculor to drop the hook" test "$(systemctl show -p MainPID --value speculor)" != "$pid_l"
+if ! sudo speculor status 2>/dev/null | grep -q observing; then
+  sed -n '1,8p;$p' timeline.txt | sed 's/^/  | timeline /'
+  systemctl list-jobs --no-pager | head -8 | sed 's/^/  | jobs /'
+  echo "  | diagnosis: $(systemctl show -p ActiveState,SubState,MainPID,NRestarts,Result speculor | tr '\n' ' ')"
+  sudo journalctl -u speculor --no-pager -n 30 | cut -c1-220 | sed 's/^/  | /'
+fi
 expect_alg ok "observing: still allowed"
 for _ in $(seq 1 12); do sudo journalctl -u speculor --no-pager | grep -q 'AUDIT.*AF_ALG (38)' && break; sleep 1; done
 check "the would-be denial is reported" sudo bash -c "journalctl -u speculor --no-pager | grep -q 'AUDIT.*AF_ALG (38)'"
@@ -150,6 +169,34 @@ check "enforcing" sudo bash -c "speculor status | grep -q enforcing"
 expect_alg PermissionError "enforcing: AF_ALG denied (EPERM)"
 sleep 8
 check "no child of speculor sends systemd notifications" bash -c "! sudo journalctl -b --no-pager | grep -q 'Got notification message from PID'"
+
+echo "== line disciplines: no hook while tty_ldisc = false, attached after a reload"
+ldisc() { $nobody python3 -c 'import fcntl, os, struct
+fd = os.open("/dev/ptmx", os.O_RDWR | os.O_NOCTTY)
+try:
+    fcntl.ioctl(fd, 0x5423, struct.pack("i", 0)); print("ok")
+except OSError as e:
+    print(type(e).__name__)' 2>&1; }
+sudo speculor status > s3.txt
+check "this policy leaves line disciplines open: file_ioctl not attached" grep -q 'file_ioctl  *off  tty_ldisc = false' s3.txt
+[[ "$(ldisc)" == ok ]] && echo "  PASS  a line discipline can be set" || { echo "  FAIL  a line discipline can be set"; fails=$((fails+1)); }
+pid_a=$(systemctl show -p MainPID --value speculor)
+sudo sed -i 's/^socket_families = \[38\]$/socket_families = [38]\ntty_ldisc = true/' /etc/speculor/policy.toml
+sudo systemctl reload speculor
+gap=no
+for _ in $(seq 1 60); do
+  p=$(systemctl show -p MainPID --value speculor)
+  [[ "$p" != "$pid_a" && "$p" != 0 ]] && systemctl is-active -q speculor && break
+  [[ "$(alg)" == PermissionError ]] || gap=yes
+  sleep 0.5
+done
+sleep 3
+check "AF_ALG stayed denied while speculor restarted" test "$gap" = no
+check "the reload restarted speculor with the new set of hooks" test "$(systemctl show -p MainPID --value speculor)" != "$pid_a"
+check "file_ioctl is attached and proven" sudo bash -c "speculor status | grep -q 'file_ioctl .* ok'"
+[[ "$(ldisc)" == PermissionError ]] && echo "  PASS  setting a line discipline is now denied" || { echo "  FAIL  setting a line discipline is now denied"; fails=$((fails+1)); }
+expect_alg PermissionError "AF_ALG still denied after the restart"
+sudo journalctl -u speculor --no-pager | grep -m1 'file_ioctl hook must be attached' | cut -c1-200 | sed 's/^/  | /'
 sleep 1
 sudo journalctl -u speculor --no-pager | grep -m1 'DENY.*AF_ALG (38)' | cut -c1-200 | sed 's/^/  | /'
 
@@ -222,6 +269,11 @@ sudo apt-get remove -y -q speculor > rm.log 2>&1
 check "removed: the service is gone" bash -c "! systemctl is-active -q speculor"
 check "removed: systemd holds none of its programs" test "$(systemctl show -p NFileDescriptorStore --value speculor 2>/dev/null || echo 0)" = 0
 expect_alg ok "removed: AF_ALG works again (everything detached)"
+if [[ "$(alg)" != ok ]]; then
+  echo "  | diagnosis: processes holding BPF links after removal:"
+  sudo bash -c 'for f in /proc/[0-9]*/fdinfo/*; do grep -q "^link_type:" "$f" 2>/dev/null && echo "${f#/proc/}"; done' | cut -d/ -f1 | sort | uniq -c | while read n p; do echo "  |   pid $p ($n links): $(tr "\0" " " < /proc/$p/cmdline 2>/dev/null | cut -c1-120)"; done
+  sudo journalctl -b --no-pager | grep -E 'speculor' | tail -12 | cut -c1-200 | sed 's/^/  | /'
+fi
 check "removed: what was learned and the policy are kept" sudo test -f /etc/speculor/policy.toml -a -d /var/lib/speculor
 sudo apt-get purge -y -q speculor > purge.log 2>&1
 check "purged: state and configuration deleted" bash -c "! sudo test -e /var/lib/speculor -o -e /etc/speculor"

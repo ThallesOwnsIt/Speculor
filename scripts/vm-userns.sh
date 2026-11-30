@@ -69,6 +69,17 @@ if [[ "${1:-}" == "--in-guest" ]]; then
 
   expect allow $nobody me/app --child-tcp-ulp
   expect allow $nobody me/app --child-userns-socket 16 3 6
+  # Transport protocols whose module is already loaded (by root, at boot):
+  # any user reaches them, the family cut cannot see them.
+  sctp=no; modprobe sctp 2>/dev/null && sctp=yes
+  dccp=no; modprobe dccp_ipv4 2>/dev/null && modprobe dccp_ipv6 2>/dev/null && dccp=yes
+  [[ $sctp == yes ]] && expect allow $nobody me/other --child-socket 2 1 132
+  [[ $dccp == yes ]] && expect allow $nobody me/other --child-socket 2 6 0
+  # A line discipline module root loaded serves any user, on a
+  # pseudo-terminal of their own.
+  hdlc=no; modprobe n_hdlc 2>/dev/null && hdlc=yes
+  [[ $hdlc == yes ]] && expect allow $nobody me/other --child-ldisc 13
+  expect allow $nobody me/other --child-ldisc 0
   # Traffic control over rtnetlink: root of a user namespace configures the
   # network it owns.
   expect allow $nobody me/app --child-userns-tc
@@ -78,6 +89,20 @@ if [[ "${1:-}" == "--in-guest" ]]; then
 userns = true
 userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup", "fs-overlay"]
 socket_options = ["tcp-ulp"]
+socket_protocols = ["sctp", "dccp"]
+tty_ldisc = true
+
+[[allow]]
+hook = "file_ioctl"
+exe = "$w/me/app"
+euid = 65534
+
+[[allow]]
+hook = "socket_create"
+family = 2
+protocol = 132
+exe = "$w/me/app"
+euid = 65534
 EOF
   "$speculor" enforce --policy "$w/policy.toml" > "$log" 2>&1 &
   sp=$!
@@ -148,6 +173,45 @@ EOF
   settle
   check "TCP_ULP denial explains itself" grep -q 'DENY  socket_setsockopt TCP_ULP (kTLS, ESP over TCP, SMC)  '"$w"'/me/app uid 65534.*\[no allow rule\]' "$log"
   check "TCP_ULP hint says how to allow" grep -q "hint: $w/me/app tried to attach a TCP upper-layer protocol.*socket_options" "$log"
+  echo "== transport protocols (SCTP, DCCP), cut for everyone"
+  if [[ $sctp == yes ]]; then
+    expect deny  $nobody me/other --child-socket 2 1 132
+    expect deny  $nobody me/other --child-socket 10 1 132
+    # SOCK_SEQPACKET with protocol 0 is SCTP, though it names no protocol.
+    expect deny  $nobody me/other --child-socket 2 5 0
+    expect deny  me/app --child-socket 2 1 132
+    expect allow $nobody me/app --child-socket 2 1 132
+    expect allow $nobody me/other --child-socket 2 1 6
+    expect allow $nobody me/other --child-socket 2 1 0
+    expect allow $nobody me/other --child-socket 2 2 0
+    settle
+    check "SCTP denial names the transport" grep -q 'DENY  socket_create AF_INET/IPPROTO_SCTP (2/132)  '"$w"'/me/other uid 65534.*\[no allow rule\]' "$log"
+    check "over IPv6 too" grep -q 'DENY  socket_create AF_INET6/IPPROTO_SCTP (10/132)  '"$w"'/me/other' "$log"
+    check "the rule lets its program through" grep -q 'ALLOW socket_create AF_INET/IPPROTO_SCTP (2/132)  '"$w"'/me/app uid 65534' "$log"
+  else
+    echo "  SKIP  no sctp module in this kernel"
+  fi
+  if [[ $dccp == yes ]]; then
+    expect deny  $nobody me/other --child-socket 2 6 0
+    expect deny  $nobody me/other --child-socket 10 6 33
+  else
+    echo "  SKIP  no dccp module in this kernel (removed upstream)"
+  fi
+  echo "== terminal line disciplines (TIOCSETD), cut for everyone"
+  # The operation is cut whatever discipline is asked for: the number is read
+  # by the kernel after the hook, so a decision on it could be raced.
+  expect deny  $nobody me/other --child-ldisc 0
+  expect deny  me/other --child-ldisc 0
+  if [[ $hdlc == yes ]]; then
+    expect deny  $nobody me/other --child-ldisc 13
+    expect allow $nobody me/app --child-ldisc 13
+    settle
+    check "the denial names the discipline asked for" grep -q 'DENY  file_ioctl TIOCSETD N_HDLC (13) (a terminal.s line discipline)  '"$w"'/me/other uid 65534.*\[no allow rule\]' "$log"
+    check "the rule lets its program through" grep -q 'ALLOW file_ioctl TIOCSETD N_HDLC (13) .* '"$w"'/me/app uid 65534' "$log"
+  else
+    echo "  SKIP  no n_hdlc module in this kernel"
+  fi
+  check "the hint names the programs that set disciplines" grep -q "hint: $w/me/other tried to set a terminal's line discipline.*pppd, slattach" "$log"
   echo "== mounts inside user namespaces"
   # The hook's default is -ENOPARAM; a wrong return would make the kernel
   # treat every parameter as taken by the LSM and drop it silently. A host

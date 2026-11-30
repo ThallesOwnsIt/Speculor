@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use speculor_agent::posture::{self, render, sysroot::SysRoot};
-use speculor_agent::{control, enforce, journal, learn, policy, report, shield};
+use speculor_agent::{brand, control, enforce, journal, learn, policy, report, shield};
 use speculor_bpf::allowlist::{Resolver, Service};
 use speculor_bpf::guard::{Hook, Tier};
 
@@ -193,6 +193,18 @@ enum PolicyCommand {
 }
 
 fn main() -> ExitCode {
+    // `speculor --version`: the banner in a terminal; outside one, the
+    // plain line scripts read.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
+        let style = brand::Style::detect();
+        let version = env!("CARGO_PKG_VERSION");
+        return if style.color {
+            write_stdout(&brand::version_banner(&style, version))
+        } else {
+            write_stdout(&format!("speculor {version}\n"))
+        };
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Posture { json, verify, root } => {
@@ -387,7 +399,7 @@ fn main() -> ExitCode {
                     eprintln!("speculor: {}", v["message"].as_str().unwrap_or(&reply));
                     ExitCode::from(1)
                 }
-                Ok(v) => write_stdout(&status_text(&v)),
+                Ok(v) => write_stdout(&status_styled(&v, &brand::Style::detect())),
                 Err(e) => {
                     eprintln!("speculor: unreadable reply ({e}): {reply}");
                     ExitCode::from(2)
@@ -447,7 +459,7 @@ fn run_agent(policy: &Path, opts: enforce::Options) -> ExitCode {
                 s.dropped,
                 s.resolutions
             ));
-            if s.canary_failed.is_some() {
+            if s.canary_failed.is_some() || s.restart.is_some() {
                 ExitCode::from(3)
             } else {
                 code
@@ -500,10 +512,18 @@ fn shield_check(file: &Path) -> ExitCode {
                 .map(|o| format!("inside user namespaces: {}", o.describe())),
         );
         v.extend(
+            c.socket_protocols
+                .iter()
+                .map(|p| format!("transport {}", p.describe())),
+        );
+        v.extend(
             c.socket_options
                 .iter()
                 .map(|o| format!("socket option {}", o.describe())),
         );
+        if c.tty_ldisc {
+            v.push("setting terminal line disciplines".into());
+        }
         if !c.blocked_modules.is_empty() {
             v.push(format!("module loads: {}", c.blocked_modules.join(", ")));
         }
@@ -612,6 +632,128 @@ fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> 
     }
 }
 
+/// `speculor status` in a terminal: the mark with who and where beside it,
+/// then the same lines as [`status_text`], colored by what they say.
+/// Outside a terminal, exactly [`status_text`].
+fn status_styled(v: &serde_json::Value, style: &brand::Style) -> String {
+    let plain = status_text(v);
+    if !style.color {
+        return plain;
+    }
+    let read = |p: &str| {
+        std::fs::read_to_string(p)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let s = |k: &str| v[k].as_str().unwrap_or("?").to_string();
+    let beside = [
+        String::new(),
+        format!(
+            "{} {}",
+            style.paint(brand::SIGNAL, "speculor"),
+            style.paint(brand::PAPER, &format!("{} · {}", s("version"), s("mode")))
+        ),
+        style.paint(
+            brand::MIST,
+            &format!(
+                "{} · {}",
+                read("/proc/sys/kernel/hostname"),
+                read("/proc/sys/kernel/osrelease")
+            ),
+        ),
+        style.paint(
+            brand::MIST,
+            &format!("pid {} · since {}", v["pid"], s("started")),
+        ),
+        String::new(),
+        String::new(),
+    ];
+    let mut out = String::new();
+    for (line, info) in style.mark(brand::MINI).iter().zip(beside.iter()) {
+        let pad = 22usize.saturating_sub(
+            brand::MINI
+                .iter()
+                .map(|(t, _)| t.chars().count())
+                .max()
+                .unwrap_or(0),
+        );
+        out += &format!("{line}{}   {info}\n", " ".repeat(pad));
+    }
+    out.push('\n');
+    for line in plain.lines().skip(1) {
+        out += &status_line(line, style);
+        out.push('\n');
+    }
+    out
+}
+
+/// One line of the status, colored: labels in mist; ok in green, trouble in
+/// yellow or red; the accent only for what is being watched (observing,
+/// learning, a shield in audit). The words stay the same.
+fn status_line(line: &str, st: &brand::Style) -> String {
+    use brand::{CRITICAL, MIST, OK, PAPER, SIGNAL, WARN};
+    let paint_word = |text: &str| -> String {
+        let mut t = text.to_string();
+        for (word, color, mark) in [
+            (" ok (", OK, "\u{2713} ok ("),
+            (" enforcing", OK, " enforcing"),
+            (" observing", SIGNAL, " \u{25cf} observing"),
+            (" learning only", SIGNAL, " \u{25cf} learning only"),
+            (" audit ", SIGNAL, " audit "),
+            (" held in audit", WARN, " held in audit"),
+            (" off ", MIST, " off "),
+            (" withdrawn", MIST, " withdrawn"),
+        ] {
+            if t.contains(word) {
+                // The leading space stays outside the color.
+                let painted = format!(" {}", st.paint(color, mark.trim_start()));
+                t = t.replacen(word, &painted, 1);
+                break;
+            }
+        }
+        t
+    };
+    if let Some(rest) = line.strip_prefix("health: ") {
+        let v = if rest == "ok" {
+            st.paint(OK, "\u{2713} ok")
+        } else {
+            st.paint(WARN, &format!("! {rest}"))
+        };
+        return format!("{} {v}", st.paint(MIST, "health:"));
+    }
+    if line.starts_with("  ") {
+        // A hook or a shield.
+        if line.contains(" FAIL") || line.contains("failed") || line.contains("Silent") {
+            return st.paint(CRITICAL, line);
+        }
+        return paint_word(line);
+    }
+    match line.split_once(": ") {
+        Some((label, value)) => {
+            let value = if label == "decisions" {
+                value
+                    .split(", ")
+                    .map(|part| match part.split_once(' ') {
+                        Some((n, rest)) if n != "0" && rest == "denied" => {
+                            st.paint(CRITICAL, &format!("\u{2715} {n} denied"))
+                        }
+                        Some((n, rest)) if n != "0" && rest == "lost" => {
+                            st.paint(WARN, &format!("! {n} lost"))
+                        }
+                        _ => st.paint(PAPER, part),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&st.paint(MIST, ", "))
+            } else {
+                let v = paint_word(&format!(" {value}"));
+                v.strip_prefix(' ').unwrap_or(&v).to_string()
+            };
+            format!("{} {value}", st.paint(MIST, &format!("{label}:")))
+        }
+        None => st.paint(PAPER, line),
+    }
+}
+
 /// `speculor status` for people.
 fn status_text(v: &serde_json::Value) -> String {
     let s = |k: &str| v[k].as_str().unwrap_or("?").to_string();
@@ -628,6 +770,15 @@ fn status_text(v: &serde_json::Value) -> String {
         },
         s("user_namespace_creation"),
     );
+    let cuts: Vec<&str> = v["cuts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .collect();
+    if !cuts.is_empty() {
+        out += &format!("cuts: {}\n", cuts.join(" · "));
+    }
     out += &format!(
         "decisions: {} denied, {} allowed by rule, {} audited, {} lost\n",
         v["decisions"]["denied"],
@@ -653,6 +804,13 @@ fn status_text(v: &serde_json::Value) -> String {
                 .as_str()
                 .map(|t| format!(" (last self-test {t})"))
                 .unwrap_or_default()
+        );
+    }
+    for h in v["hooks_off"].as_array().into_iter().flatten() {
+        out += &format!(
+            "  {:<22} off  {}\n",
+            h[0].as_str().unwrap_or("?"),
+            h[1].as_str().unwrap_or("")
         );
     }
     match v["learning"].as_object() {
@@ -760,12 +918,23 @@ fn policy_check(file: &Path) -> ExitCode {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let transports = if c.socket_protocols.is_empty() {
+                "none".to_string()
+            } else {
+                c.socket_protocols
+                    .iter()
+                    .map(|p| p.describe())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             header += &format!(
-                "cut: {} socket families, userns creation {}, inside user namespaces {inside}, \
-                 socket options {options}, module autoload {} ({} risky patterns), {} blocked \
-                 modules, module integrity {}, executor {}\n",
+                "cut: {} socket families, transports {transports}, userns creation {}, inside \
+                 user namespaces {inside}, socket options {options}, line disciplines {}, module \
+                 autoload {} ({} risky patterns), {} blocked modules, module integrity {}, \
+                 executor {}\n",
                 c.socket_families.resolve().len(),
                 c.userns,
+                c.tty_ldisc,
                 c.module_autoload,
                 c.risky_modules.len(),
                 c.blocked_modules.len(),
@@ -873,5 +1042,74 @@ fn write_stdout(text: &str) -> ExitCode {
             eprintln!("speculor: cannot write output: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> serde_json::Value {
+        serde_json::json!({
+            "version": "0.0.1", "pid": 5653, "started": "2026-11-30T14:46:22Z",
+            "mode": "observing", "policy": "/etc/speculor/policy.toml",
+            "policy_loaded": "2026-11-30T14:46:22Z", "allow_rules": 14,
+            "cuts": ["socket families", "transport protocols (SCTP, DCCP)"],
+            "user_namespace_creation": "open",
+            "decisions": {"denied": 3, "allowed_by_rule": 12, "audited": 0, "lost": 0},
+            "held_by_systemd": true,
+            "hooks": [
+                {"hook": "socket_create", "tier": "T1b", "working": true,
+                 "last_canary": "2026-11-30T14:46:21Z", "canary": "ok"}
+            ],
+            "hooks_off": [["file_ioctl", "tty_ldisc = false: not attached, no cost on ioctls"]],
+            "learning": null, "degraded": [], "shields": null
+        })
+    }
+
+    #[test]
+    fn outside_a_terminal_the_status_is_the_plain_text() {
+        let v = sample();
+        assert_eq!(status_styled(&v, &brand::Style::PLAIN), status_text(&v));
+    }
+
+    #[test]
+    fn in_a_terminal_the_status_keeps_its_words_with_color_and_marks() {
+        let v = sample();
+        let st = brand::Style {
+            color: true,
+            utf8: true,
+            width: Some(100),
+        };
+        let out = status_styled(&v, &st);
+        let bare: String = {
+            let mut s = String::new();
+            let mut esc = false;
+            for c in out.chars() {
+                match (esc, c) {
+                    (false, '\x1b') => esc = true,
+                    (true, 'm') => esc = false,
+                    (true, _) => {}
+                    (false, c) => s.push(c),
+                }
+            }
+            s
+        };
+        if std::env::var_os("SPECULOR_PREVIEW").is_some() {
+            eprintln!("{bare}");
+        }
+        assert!(out.contains('\x1b'), "colored");
+        for want in [
+            "speculor 0.0.1 · observing",
+            "\u{25cf} observing",
+            "\u{2715} 3 denied",
+            "12 allowed by rule",
+            "\u{2713} ok (last self-test",
+            "file_ioctl",
+            "cuts: socket families",
+        ] {
+            assert!(bare.contains(want), "{want:?} in\n{bare}");
+        }
+        assert!(bare.starts_with("sPECULo"), "the mini mark first:\n{bare}");
     }
 }

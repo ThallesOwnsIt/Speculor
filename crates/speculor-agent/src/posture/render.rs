@@ -249,6 +249,14 @@ fn surfaces(out: &mut String, p: &Painter, r: &RiskReport) {
             None => p.paint("33", "not cuttable yet"),
         };
         let _ = writeln!(out, "  {:>32} {cut}", "");
+        if let Some(u) = &s.used_by {
+            let _ = writeln!(
+                out,
+                "  {:>32} {}",
+                "",
+                p.paint("2", &format!("used by: {u}"))
+            );
+        }
     };
     let open: Vec<&SurfaceRisk> = r
         .surfaces

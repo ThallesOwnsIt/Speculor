@@ -11,8 +11,8 @@ use speculor_bpf::guard::{Hook, MAX_FAMILY};
 use super::names::{self, family_name};
 use super::{Candidate, EVERYDAY_FAMILIES, Learner, Operation, Session};
 use crate::policy::{
-    Cut, Families, KernelApproval, SocketOption, UsernsOp, default_userns_inside, render_cut,
-    render_kernel, render_spec,
+    Cut, Families, KernelApproval, SocketOption, SocketProtocol, UsernsOp, default_userns_inside,
+    render_cut, render_kernel, render_spec,
 };
 
 fn who(c: &Candidate, users: &HashMap<u32, String>) -> String {
@@ -259,6 +259,12 @@ pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
             }
             v
         },
+        socket_protocols: if has(Hook::SocketCreate) {
+            SocketProtocol::ALL.to_vec()
+        } else {
+            Vec::new()
+        },
+        tty_ldisc: has(Hook::FileIoctl),
         socket_options: if has(Hook::SocketSetsockopt) {
             SocketOption::ALL.to_vec()
         } else {
@@ -400,9 +406,13 @@ fn cut_section(
 ) -> String {
     let mut s = String::from(
         "\n# ==== What `speculor enforce` denies unless an allow rule below matches.\n\
-         # Rehearse first with `speculor enforce --observe`. risky_modules is a shield\n\
-         # decision: while it is empty, module requests by kernel threads are\n\
-         # never denied, and unprivileged processes without a rule still are.\n#\n",
+         # Rehearse first with `speculor enforce --observe`.\n\
+         # module_autoload: an unprivileged program cannot make the kernel load a\n\
+         # module (each request below says what it opens); root can, as always.\n\
+         # socket_protocols: SCTP and DCCP stay cut even when their module is\n\
+         # already loaded, which the family cut cannot see.\n\
+         # risky_modules: modules a kernel thread may not load on a user's behalf.\n\
+         # Empty by default: IPsec, dm-crypt and Wi-Fi load crypto modules that way.\n#\n",
     );
     if !broken.is_empty() {
         s += &comment(&broken_warning(broken, users));

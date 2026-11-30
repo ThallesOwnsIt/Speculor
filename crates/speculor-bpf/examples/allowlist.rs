@@ -42,6 +42,7 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("--child-alg") => child_alg(),
         Some("--child-tcp-ulp") => child_tcp_ulp(),
+        Some("--child-ldisc") => child_ldisc(args.get(2).and_then(|d| d.parse().ok())),
         Some(
             mode @ ("--child-tc"
             | "--child-userns-tc"
@@ -118,6 +119,34 @@ fn child_alg() -> ExitCode {
         Ok(_) => ExitCode::from(OK as u8),
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => ExitCode::from(DENIED as u8),
         Err(_) => ExitCode::from(2),
+    }
+}
+
+/// Sets line discipline `disc` (13: N_HDLC) on a new pseudo-terminal.
+/// Exit 0 if set, 1 if denied (EPERM), 2 otherwise (no such discipline,
+/// no /dev/ptmx).
+#[allow(unsafe_code)]
+fn child_ldisc(disc: Option<libc::c_int>) -> ExitCode {
+    let Some(disc) = disc else {
+        return ExitCode::from(2);
+    };
+    // SAFETY: plain syscalls on a descriptor this function opens and closes.
+    unsafe {
+        let fd = libc::open(
+            c"/dev/ptmx".as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return ExitCode::from(2);
+        }
+        let r = libc::ioctl(fd, libc::TIOCSETD, &raw const disc);
+        let err = std::io::Error::last_os_error().raw_os_error();
+        libc::close(fd);
+        match (r, err) {
+            (0, _) => ExitCode::from(OK as u8),
+            (_, Some(libc::EPERM)) => ExitCode::from(DENIED as u8),
+            _ => ExitCode::from(2),
+        }
     }
 }
 

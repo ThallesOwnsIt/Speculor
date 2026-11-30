@@ -66,6 +66,87 @@ struct SurfaceDef {
     exclude: Vec<String>,
     #[serde(default)]
     note: Option<String>,
+    /// Names the kernel asks modprobe for when it needs `modules`.
+    #[serde(default)]
+    aliases: Vec<String>,
+    /// Who legitimately uses it.
+    #[serde(default)]
+    used_by: Option<String>,
+}
+
+/// What a module request, a module or a socket gives access to, for the
+/// people reading a decision line, a hint or the candidate policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceInfo {
+    pub slug: &'static str,
+    pub title: &'static str,
+    pub used_by: Option<&'static str>,
+    /// The first module that implements it (the one to load at boot).
+    pub module: Option<&'static str>,
+    /// Bugs syzbot found in it within the snapshot's window, and the date
+    /// the window starts.
+    pub bugs: Option<(u32, &'static str)>,
+}
+
+struct Lookup {
+    catalogue: Catalogue,
+    snapshot: Snapshot,
+}
+
+fn lookup() -> &'static Lookup {
+    static LOOKUP: std::sync::OnceLock<Lookup> = std::sync::OnceLock::new();
+    LOOKUP.get_or_init(|| Lookup {
+        catalogue: catalogue(),
+        snapshot: snapshot(),
+    })
+}
+
+fn surface_info(s: &'static SurfaceDef) -> SurfaceInfo {
+    let snap = &lookup().snapshot;
+    SurfaceInfo {
+        slug: &s.slug,
+        title: &s.title,
+        used_by: s.used_by.as_deref(),
+        module: s.modules.first().map(String::as_str),
+        bugs: snap
+            .surface
+            .get(&s.slug)
+            .map(|b| (b.window, snap.window_from.as_str())),
+    }
+}
+
+/// An alias ending in `-` or `_` is a prefix; any other matches itself and
+/// the names it starts, up to a `-` (`net-pf-2-proto-132` matches
+/// `net-pf-2-proto-132-type-1`, `net-pf-3` does not match `net-pf-38`).
+fn alias_matches(alias: &str, name: &str) -> bool {
+    if alias.ends_with(['-', '_']) {
+        name.starts_with(alias)
+    } else {
+        name.strip_prefix(alias)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    }
+}
+
+/// The surface a module request (`net-pf-2-proto-132-type-1`,
+/// `tty-ldisc-13`) or a module (`algif_aead`) opens.
+pub fn module_surface(name: &str) -> Option<SurfaceInfo> {
+    let norm = name.replace('-', "_");
+    lookup()
+        .catalogue
+        .surface
+        .iter()
+        .find(|s| {
+            s.aliases.iter().any(|a| alias_matches(a, name))
+                || s.modules.iter().any(|m| m.replace('-', "_") == norm)
+        })
+        .map(surface_info)
+}
+
+/// The surface of a socket family, or of a transport inside one.
+pub fn socket_surface(family: u32, protocol: Option<i32>) -> Option<SurfaceInfo> {
+    protocol
+        .and_then(|p| module_surface(&format!("net-pf-{family}-proto-{p}")))
+        .or_else(|| module_surface(&format!("net-pf-{family}")))
 }
 
 /// Bugs syzbot found in a surface.
@@ -153,6 +234,9 @@ pub struct SurfaceRisk {
     pub cut: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Who legitimately uses it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,6 +415,7 @@ fn assess(
         bugs,
         cut: (!def.cut.is_empty()).then(|| def.cut.clone()),
         note: def.note.clone(),
+        used_by: def.used_by.clone(),
     }
 }
 
@@ -360,6 +445,61 @@ pub fn rank(root: &SysRoot, inv: &Inventory, findings: &[Finding]) -> RiskReport
         window_to: snap.as_of,
         bugs: snap.bugs,
         surfaces,
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn module_requests_modules_and_sockets_name_their_surface() {
+        let slug = |n: &str| module_surface(n).map(|i| i.slug);
+        assert_eq!(slug("net-pf-2-proto-132-type-1"), Some("sctp"));
+        assert_eq!(slug("net-pf-10-proto-132"), Some("sctp"));
+        assert_eq!(slug("net-pf-38"), Some("af_alg"));
+        assert_eq!(slug("algif-aead"), Some("af_alg"));
+        assert_eq!(slug("algif_aead"), Some("af_alg"), "a module name");
+        assert_eq!(slug("tty-ldisc-13"), Some("ldisc"));
+        assert_eq!(slug("tty-ldisc-1"), None, "N_SLIP is not catalogued");
+        assert_eq!(slug("net-pf-3"), Some("hamradio"));
+        assert_eq!(slug("net-pf-38x"), None);
+        assert_eq!(slug("sch_netem"), Some("net_sched"));
+        assert_eq!(slug("fs-overlay"), Some("overlayfs"));
+        assert_eq!(slug("nonexistent-module"), None);
+        let sctp = socket_surface(2, Some(132)).unwrap();
+        assert_eq!(sctp.slug, "sctp");
+        assert_eq!(sctp.module, Some("sctp"));
+        assert!(sctp.used_by.is_some_and(|u| u.contains("telecom")));
+        assert!(sctp.bugs.is_some_and(|(n, from)| n > 0 && !from.is_empty()));
+        assert_eq!(socket_surface(38, None).map(|i| i.slug), Some("af_alg"));
+        assert_eq!(
+            socket_surface(16, Some(12)).map(|i| i.slug),
+            Some("nfnetlink")
+        );
+        assert_eq!(
+            socket_surface(2, Some(6)),
+            None,
+            "TCP is not a catalogued surface"
+        );
+    }
+
+    #[test]
+    fn every_surface_with_modules_says_who_uses_it_and_aliases_are_sane() {
+        for s in &lookup().catalogue.surface {
+            if !s.modules.is_empty() && !s.aliases.is_empty() {
+                assert!(s.used_by.is_some(), "{}: aliases but no used_by", s.slug);
+            }
+            for a in &s.aliases {
+                assert!(
+                    !a.is_empty()
+                        && a.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
+                    "{}: alias {a:?}",
+                    s.slug
+                );
+            }
+        }
     }
 }
 
@@ -399,6 +539,14 @@ mod tests {
                 "{}: group",
                 s.slug
             );
+            if let Some(cut) = s.cut.strip_prefix("socket_protocols = [\"") {
+                let op = cut.split('"').next().unwrap();
+                assert!(
+                    crate::policy::SocketProtocol::parse(op).is_ok(),
+                    "{}: {op} is not a valid socket_protocols entry",
+                    s.slug
+                );
+            }
             if let Some(cut) = s.cut.strip_prefix("socket_options = [\"") {
                 let op = cut.split('"').next().unwrap();
                 assert!(

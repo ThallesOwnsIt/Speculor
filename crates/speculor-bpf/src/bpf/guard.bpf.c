@@ -96,6 +96,7 @@ enum guard_hook {
 	GH_SOCKET_SETSOCKOPT = 6,
 	GH_FS_PARAM = 7,
 	GH_NETLINK_SEND = 8,
+	GH_FILE_IOCTL = 9,
 };
 
 /* Origin classes of the request matrix, in events. */
@@ -323,6 +324,26 @@ struct {
 	__type(key, struct userns_op);
 	__type(value, __u8);
 } userns_inside SEC(".maps");
+
+/*
+ * Transport protocols cut for everyone inside a family that stays open
+ * (SCTP and DCCP over IPv4 and IPv6), keyed like userns_inside. The
+ * family is flagged in protocol_families, so a socket of any other family
+ * costs one array lookup. Layout mirrored by src/guard.rs.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAX_FAMILY);
+	__type(key, __u32);
+	__type(value, __u8);
+} protocol_families SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32);
+	__type(key, struct userns_op);
+	__type(value, __u8);
+} socket_protocols SEC(".maps");
 
 /*
  * Socket options cut the same way, by level and option name:
@@ -1071,6 +1092,43 @@ static __always_inline __u8 *userns_inside_rule(int family, int protocol)
 	return action;
 }
 
+/*
+ * The transport an IPv4 or IPv6 socket gets. Protocol 0 takes the first
+ * protocol registered for the type: SCTP for SOCK_SEQPACKET, DCCP for
+ * SOCK_DCCP, so socket(AF_INET, SOCK_SEQPACKET, 0) is SCTP although it
+ * names no protocol. Raw sockets reach no transport (-1). Other families
+ * keep the protocol as given.
+ */
+static __always_inline int inet_protocol(int family, int type, int protocol)
+{
+	if (family != 2 /* AF_INET */ && family != 10 /* AF_INET6 */)
+		return protocol;
+	type &= 0xf; /* SOCK_TYPE_MASK */
+	if (type == 3 /* SOCK_RAW */)
+		return -1;
+	if (protocol == 0) {
+		if (type == 5 /* SOCK_SEQPACKET */)
+			return 132; /* IPPROTO_SCTP */
+		if (type == 6 /* SOCK_DCCP */)
+			return 33; /* IPPROTO_DCCP */
+	}
+	return protocol;
+}
+
+/* The rule for a transport protocol cut for everyone, or 0. */
+static __always_inline __u8 *protocol_rule(int family, int protocol)
+{
+	struct userns_op op = {};
+	__u32 key = family;
+	__u8 *any = bpf_map_lookup_elem(&protocol_families, &key);
+
+	if (!any || !*any || protocol < 0)
+		return 0;
+	op.family = family;
+	op.protocol = protocol;
+	return bpf_map_lookup_elem(&socket_protocols, &op);
+}
+
 static __always_inline int guard_socket(int family, int type, int protocol, int kern, __u8 tier)
 {
 	union module_name none = {};
@@ -1079,6 +1137,7 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 	__u8 *action;
 	__u8 allowed;
 	__u8 reason = 0;
+	int transport;
 	__u32 key;
 
 	/* Sockets the kernel creates for itself are never filtered. */
@@ -1095,8 +1154,15 @@ static __always_inline int guard_socket(int family, int type, int protocol, int 
 
 	if (family < 0 || family >= MAX_FAMILY)
 		return 0;
+	/* Decisions, rules and events name the transport the socket gets. */
+	transport = inet_protocol(family, type, protocol);
+	if (transport >= 0)
+		protocol = transport;
 	key = family;
 	action = bpf_map_lookup_elem(&socket_rules, &key);
+	if (!action || *action == GA_NONE)
+		/* The family stays open; maybe this transport is cut. */
+		action = protocol_rule(family, transport);
 	if (!action || *action == GA_NONE) {
 		/* Not cut for everyone; maybe inside user namespaces. */
 		action = userns_inside_rule(family, protocol);
@@ -1269,6 +1335,110 @@ int BPF_PROG(t1b_netlink_send, struct sock *sk, struct sk_buff *skb, int ret)
 	if (ret)
 		return ret;
 	return guard_netlink_send(sk, skb, GT_T1B);
+}
+
+/* ---- file_ioctl: setting a terminal's line discipline ------------------- */
+
+#define TIOCSETD 0x5423
+
+/* The action for setting a line discipline, for everyone. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u8);
+} ldisc_cut SEC(".maps");
+
+static __always_inline void ldisc_event(const struct caller *c, const struct identity *id, __u8 kind,
+					__u8 tier, __u8 action, __u8 allowed, int disc)
+{
+	struct guard_event *e = event_start(c, id, kind, GH_FILE_IOCTL, tier, action, allowed);
+
+	if (!e)
+		return;
+	/* The discipline asked for, for the record only (-1: unreadable). */
+	e->family = disc;
+	bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * TIOCSETD attaches a line discipline's kernel code (HDLC, GSM 07.10,
+ * SLIP, CAN, X.25...) to a terminal. Any user can, on a pseudo-terminal of
+ * their own, and a discipline module some root process loaded serves
+ * everyone. The cut is the operation itself, whatever discipline is asked
+ * for: the number sits in user memory that the kernel reads again after
+ * this hook, so a decision based on it could be raced by another thread.
+ */
+static __always_inline int guard_ldisc(unsigned int cmd, unsigned long arg, __u8 tier)
+{
+	union module_name none = {};
+	struct identity id = {};
+	struct caller c = {};
+	__u32 zero = 0;
+	__u8 *action;
+	__u8 allowed;
+	int disc = -1;
+
+	/* Every ioctl on the system passes here: one compare for all but one. */
+	if (cmd != TIOCSETD)
+		return 0;
+	if (bpf_probe_read_user(&disc, sizeof(disc), (void *)arg))
+		disc = -1;
+	if (canary_armed()) {
+		caller_load(&c);
+		if (caller_is(&c, c.canary_tgid)) {
+			identity_load(&id);
+			ldisc_event(&c, &id, GE_CANARY, tier, GA_NONE, 0, disc);
+		}
+	}
+	action = bpf_map_lookup_elem(&ldisc_cut, &zero);
+	if (!action || *action == GA_NONE)
+		return 0;
+	caller_load(&c);
+	if (!in_scope(&c))
+		return 0;
+	identity_load(&id);
+	allowed = allowlisted(GH_FILE_IOCTL, 0, 0, &none, &id);
+	if (!already_reported(GH_FILE_IOCTL, *action, allowed, 0, &id, disc, 0, 0, &none))
+		ldisc_event(&c, &id, GE_DECISION, tier, *action, allowed, disc);
+	return verdict(*action == GA_DENY && !allowed);
+}
+
+SEC("lsm/file_ioctl")
+int BPF_PROG(t1_file_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_ldisc(cmd, arg, GT_T1);
+}
+
+SEC("fmod_ret/security_file_ioctl")
+int BPF_PROG(t1b_file_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_ldisc(cmd, arg, GT_T1B);
+}
+
+/*
+ * 32-bit processes on a 64-bit kernel have their own hook since 6.8
+ * (before, compat ioctls went through file_ioctl). Loaded only where the
+ * kernel has it.
+ */
+SEC("lsm/file_ioctl_compat")
+int BPF_PROG(t1_file_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_ldisc(cmd, arg, GT_T1);
+}
+
+SEC("fmod_ret/security_file_ioctl_compat")
+int BPF_PROG(t1b_file_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_ldisc(cmd, arg, GT_T1B);
 }
 
 /* ---- socket_setsockopt -------------------------------------------------- */
@@ -1685,18 +1855,34 @@ static __always_inline int module_read(int id)
 	return 0;
 }
 
-/* Module name from the file name: up to the first '.', '-' read as '_'. */
-static __always_inline void module_name_from_leaf(struct guard_event *e)
+/*
+ * Module name from the file name: up to the first '.', '-' read as '_'.
+ * Read from the file's own dentry with the kernel's module-name length, not
+ * from the path walk (whose components are cut at PATH_NAME_LEN), so a long
+ * name is matched whole. e->name is zeroed by event_fill, as the exact-match
+ * lookup in blocked_modules needs.
+ */
+static __always_inline void module_name_from_file(struct file *file, struct guard_event *e)
 {
+	const unsigned char *leaf = BPF_CORE_READ(file, f_path.dentry, d_name.name);
 	char ch;
-	int i;
+	int i, end = 0;
 
+	if (bpf_probe_read_kernel_str(e->name, MODULE_NAME_LEN, leaf) < 0) {
+		__builtin_memset(e->name, 0, MODULE_NAME_LEN);
+		return;
+	}
 #pragma clang loop unroll(full)
-	for (i = 0; i < PATH_NAME_LEN; i++) {
-		ch = e->path[0][i];
-		if (ch == 0 || ch == '.')
+	for (i = 0; i < MODULE_NAME_LEN; i++) {
+		ch = e->name[i];
+		if (ch == 0)
 			break;
-		e->name[i] = ch == '-' ? '_' : ch;
+		if (ch == '.')
+			end = 1;
+		if (end)
+			e->name[i] = 0;
+		else if (ch == '-')
+			e->name[i] = '_';
 	}
 }
 
@@ -1734,7 +1920,7 @@ static __always_inline int guard_modload(struct file *file, int id, __u8 tier)
 	 * not take: copy it out as a plain number. */
 	bpf_probe_read_kernel(&fileptr, sizeof(fileptr), &file);
 	path_fill(e, fileptr);
-	module_name_from_leaf(e);
+	module_name_from_file(file, e);
 	if (!(e->path_flags & PATH_COMPLETE) || !(e->path_flags & PATH_MODULE_TREE) ||
 	    (e->path_flags & (PATH_UNTRUSTED_FILE | PATH_UNTRUSTED_DIR)))
 		reason |= GR_UNTRUSTED;

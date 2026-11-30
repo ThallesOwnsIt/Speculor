@@ -145,13 +145,17 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   fi
   sleep 0.5
   kill -INT "$enforcer"; wait "$enforcer"
+  # The learned policy cuts SCTP itself (socket_protocols), so an unlearned
+  # program is stopped at the socket, before any module request; without
+  # that cut the autoload matrix would stop the module request.
   if [[ $sctp_free != yes ]]; then
-    echo "  SKIP  unlearned module request denied by the matrix (no unloaded sctp module)"
-  elif grep -q 'DENY  kernel_module_request net-pf-2-proto-132.*unprivileged' "$w/enforce.log" \
+    echo "  SKIP  unlearned SCTP stopped (no unloaded sctp module)"
+  elif { grep -q 'DENY  socket_create AF_INET/IPPROTO_SCTP (2/132)' "$w/enforce.log" \
+         || grep -q 'DENY  kernel_module_request net-pf-2-proto-132.*unprivileged' "$w/enforce.log"; } \
        && ! grep -q '^sctp ' /proc/modules; then
-    echo "  PASS  unlearned module request (SCTP) denied by the matrix"
+    echo "  PASS  unlearned SCTP stopped, and its module never loaded"
   else
-    echo "  FAIL  unlearned module request (SCTP) denied by the matrix"; fails=$((fails+1))
+    echo "  FAIL  unlearned SCTP stopped, and its module never loaded"; fails=$((fails+1))
   fi
   grep -q 'speculor: detached' "$w/enforce.log" && echo "  PASS  detached on Ctrl-C" \
     || { echo "  FAIL  detached on Ctrl-C"; fails=$((fails+1)); }

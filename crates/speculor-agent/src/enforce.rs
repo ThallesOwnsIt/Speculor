@@ -118,6 +118,18 @@ pub struct Summary {
     /// The periodic canary found a hook that stopped working, and systemd
     /// holds the programs: exit so it restarts the service.
     pub canary_failed: Option<String>,
+    /// The policy needs another set of hooks, and systemd holds the
+    /// programs: exit so it starts the service with the new set.
+    pub restart: Option<String>,
+}
+
+/// Whether the file_ioctl hook should be attached. It costs something on
+/// every ioctl of the host, so it is left out when a policy cuts and
+/// neither it nor a shield in force cuts terminal line disciplines
+/// (`tty_ldisc = false`). Learning only, it is attached: learning has to see
+/// who sets line disciplines.
+fn wants_ldisc_hook(present: bool, cut: &Cut, layers: &[(Cut, Action)]) -> bool {
+    !present || cut.is_empty() || cut.tty_ldisc || layers.iter().any(|(c, _)| c.tty_ldisc)
 }
 
 /// Hooks a cut needs, with what it is for.
@@ -142,8 +154,14 @@ fn needs(cut: &Cut) -> Vec<(Hook, &'static str)> {
             "x_tables configuration inside user namespaces",
         ));
     }
+    if !cut.socket_protocols.is_empty() {
+        v.push((Hook::SocketCreate, "transport protocols (SCTP, DCCP)"));
+    }
     if !cut.socket_options.is_empty() {
         v.push((Hook::SocketSetsockopt, "TCP upper-layer protocols (kTLS)"));
+    }
+    if cut.tty_ldisc {
+        v.push((Hook::FileIoctl, "terminal line disciplines"));
     }
     if cut.userns_inside.contains(&UsernsOp::NetSched) {
         v.push((
@@ -213,7 +231,22 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     let ksyms = Ksyms::load().unwrap_or_default();
     let watcher = Watcher::new().map_err(|e| format!("cannot watch directories: {e}"))?;
 
-    let selection = select_tiers(&Hook::ALL);
+    let layers = shields
+        .as_ref()
+        .map(|s| s.layers(opts.observe))
+        .unwrap_or_default();
+    let ldisc_hook = wants_ldisc_hook(present, &cut, &layers);
+    let hooks: Vec<Hook> = Hook::ALL
+        .into_iter()
+        .filter(|h| *h != Hook::FileIoctl || ldisc_hook)
+        .collect();
+    if !ldisc_hook {
+        log.notice(
+            "speculor: file_ioctl is not attached: the policy sets tty_ldisc = false, so ioctls \
+             cost nothing extra",
+        );
+    }
+    let selection = select_tiers(&hooks);
     let mut g = Guard::load(&selection.chosen).map_err(|e| format!("cannot load guard: {e}"))?;
     let mut working = Vec::new();
     let mut degraded = Vec::new();
@@ -340,6 +373,7 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
         retry_until: None,
         shields,
         next_shields: Instant::now() + SHIELDS_EVERY,
+        hooks_said: None,
         opts,
     };
     agent.announce();
@@ -406,6 +440,9 @@ struct Agent<'a> {
     retry_until: Option<Instant>,
     shields: Option<ShieldState>,
     next_shields: Instant,
+    /// The file_ioctl hook the policy last needed, when that differed from
+    /// what is attached and was said (once).
+    hooks_said: Option<bool>,
 }
 
 /// How often shields are evaluated again (an audit time ending, an expiry).
@@ -520,8 +557,51 @@ impl Agent<'_> {
             {
                 break;
             }
+            if self.hooks_changed() {
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Whether the hooks attached still match what the policy and the
+    /// shields need. file_ioctl is attached only where line disciplines are
+    /// cut, and changing that takes a new process. Returns whether to exit:
+    /// under systemd, which starts speculor again with the new set while
+    /// holding the programs, so nothing is left unguarded meanwhile.
+    fn hooks_changed(&mut self) -> bool {
+        let want = wants_ldisc_hook(self.active.present, &self.active.cut, &self.shield_layers());
+        let have = self.g.plan().iter().any(|(h, _)| *h == Hook::FileIoctl);
+        if want == have {
+            self.hooks_said = None;
+            return false;
+        }
+        let exit = self.summary.held_by_systemd;
+        if !exit && self.hooks_said == Some(want) {
+            return false;
+        }
+        self.hooks_said = Some(want);
+        let what = if want {
+            "now cuts terminal line disciplines, so the file_ioctl hook must be attached"
+        } else {
+            "no longer cuts terminal line disciplines, so the file_ioctl hook and its cost on \
+             every ioctl can go"
+        };
+        let msg = format!(
+            "{} speculor: the policy {what}. {}",
+            names::utc(SystemTime::now()),
+            if exit {
+                "Restarting so systemd starts speculor with the new set of hooks; the programs it \
+                 holds stay attached meanwhile."
+            } else {
+                "Not under systemd: restart speculor to apply it."
+            }
+        );
+        self.log.notice(&msg);
+        if exit {
+            self.summary.restart = Some(what.into());
+        }
+        exit
     }
 
     fn finish(mut self) -> Summary {
@@ -1158,6 +1238,15 @@ impl Agent<'_> {
             policy: self.policy_path.display().to_string(),
             policy_loaded: self.active.present.then(|| names::utc(self.active.loaded)),
             allow_rules: self.active.rules.len(),
+            cuts: {
+                let mut v: Vec<&'static str> = Vec::new();
+                for (_, what) in needs(&self.active.cut) {
+                    if !v.contains(&what) {
+                        v.push(what);
+                    }
+                }
+                v
+            },
             user_namespace_creation: if !self.active.cut.userns {
                 "open"
             } else if self.relaxed {
@@ -1178,6 +1267,16 @@ impl Agent<'_> {
                     canary: c.result.clone(),
                 })
                 .collect(),
+            hooks_off: if self.g.plan().iter().any(|(h, _)| *h == Hook::FileIoctl)
+                || wants_ldisc_hook(self.active.present, &self.active.cut, &self.shield_layers())
+            {
+                Vec::new()
+            } else {
+                vec![(
+                    "file_ioctl",
+                    "tty_ldisc = false: not attached, no cost on ioctls",
+                )]
+            },
             decisions: Counters {
                 denied: self.summary.denied,
                 allowed_by_rule: self.summary.allowed_by_rule,
@@ -1219,8 +1318,12 @@ pub struct Status {
     /// When the policy in force was read; `None`: no policy file.
     pub policy_loaded: Option<String>,
     pub allow_rules: usize,
+    /// What the policy in force cuts, for people.
+    pub cuts: Vec<&'static str>,
     pub user_namespace_creation: &'static str,
     pub hooks: Vec<HookStatus>,
+    /// Hooks left out on purpose, with why.
+    pub hooks_off: Vec<(&'static str, &'static str)>,
     pub decisions: Counters,
     pub held_by_systemd: bool,
     pub learning: Option<LearningStatus>,
@@ -1302,7 +1405,11 @@ fn cut_covers(cut: &Cut, relaxed: bool, e: &GuardEvent) -> bool {
                 .iter()
                 .any(|&(cf, cp)| cf == f && (cp.is_none() || cp == Some(e.protocol)))
         }
-        Hook::SocketCreate => cut.socket_families.resolve().contains(&(e.family as u32)),
+        Hook::SocketCreate => {
+            let f = e.family as u32;
+            cut.socket_families.resolve().contains(&f)
+                || policy::protocol_pairs(&cut.socket_protocols).contains(&(f, e.protocol))
+        }
         Hook::UsernsCreate => cut.userns && !relaxed,
         Hook::SocketSetsockopt if inside => cut.userns_inside.contains(&UsernsOp::Xtables),
         Hook::SocketSetsockopt => !cut.socket_options.is_empty(),
@@ -1314,6 +1421,7 @@ fn cut_covers(cut: &Cut, relaxed: bool, e: &GuardEvent) -> bool {
                 || (e.reason & REASON_BLOCKED != 0 && !cut.blocked_modules.is_empty())
         }
         Hook::BprmCheck => e.reason & REASON_UNTRUSTED != 0 && cut.executor,
+        Hook::FileIoctl => cut.tty_ldisc,
     }
 }
 
@@ -1644,6 +1752,20 @@ fn apply(
     ));
     g.set_sockopt_rules(&combine(options))
         .map_err(|e| err("socket options", &e))?;
+    let mut protocols: Vec<(Vec<(u32, i32)>, Action)> = layers
+        .iter()
+        .map(|(c, a)| (policy::protocol_pairs(&c.socket_protocols), *a))
+        .collect();
+    protocols.push((
+        policy::protocol_pairs(&policy::SocketProtocol::ALL),
+        watch(true),
+    ));
+    g.set_socket_protocols(&combine(protocols))
+        .map_err(|e| err("transport protocols", &e))?;
+    if g.plan().iter().any(|(h, _)| *h == Hook::FileIoctl) {
+        g.set_ldisc(stronger(strongest(&layers, |c| c.tty_ldisc), watch(true)))
+            .map_err(|e| err("terminal line disciplines", &e))?;
+    }
     if g.plan().iter().any(|(h, _)| *h == Hook::NetlinkSend) {
         g.set_netsched(stronger(
             strongest(&layers, |c| c.userns_inside.contains(&UsernsOp::NetSched)),
@@ -2209,6 +2331,11 @@ fn decision(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> Deci
             "netlink_send {} (traffic control) on a network owned by a user namespace",
             policy::tc_message_name(e.sock_type)
         )
+    } else if e.hook == Hook::FileIoctl {
+        format!(
+            "file_ioctl TIOCSETD {} (a terminal's line discipline)",
+            names::ldisc_name(e.family)
+        )
     } else if e.hook == Hook::SocketSetsockopt && e.reason & REASON_USERNS != 0 {
         format!(
             "socket_setsockopt {} (x_tables) on a network owned by a user namespace",
@@ -2228,6 +2355,22 @@ fn decision(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> Deci
 }
 
 /// For a denial an operator may need to undo, how to: `(dedup key, text)`.
+/// Who uses a surface and what the kernel's fuzzer found in it, for hints:
+/// what an operator weighs before allowing it.
+fn surface_facts(s: Option<crate::posture::risk::SurfaceInfo>) -> String {
+    let Some(s) = s else {
+        return String::new();
+    };
+    let mut v = String::new();
+    if let Some(u) = s.used_by {
+        v += &format!(" Used by: {u}.");
+    }
+    if let Some((n, from)) = s.bugs.filter(|(n, _)| *n > 0) {
+        v += &format!(" The kernel's fuzzer (syzbot) found {n} bugs in it since {from}.");
+    }
+    v
+}
+
 fn hint(e: &GuardEvent, ctl: &Control) -> Option<(String, String)> {
     if !e.denied || e.origin.kthread {
         return None;
@@ -2295,6 +2438,55 @@ fn hint(e: &GuardEvent, ctl: &Control) -> Option<(String, String)> {
                 ctl.reload
             ),
         )),
+        Hook::KernelModuleRequest => {
+            let s = crate::posture::risk::module_surface(&e.module);
+            let boot = s.and_then(|s| s.module).map_or_else(
+                || "list it in /etc/modules-load.d/".to_string(),
+                |m| format!("echo {m} > /etc/modules-load.d/{m}.conf"),
+            );
+            Some((
+                format!("kmod {prog} {}", e.module),
+                format!(
+                    "speculor: hint: {prog} asked the kernel to load a module ({}{}), which only \
+                     privileged programs may do here.{} If this host relies on it, load the \
+                     module at boot as root ({boot}) or allow the program (speculor learn \
+                     proposes the rule), then reload with `{}`.",
+                    e.module,
+                    s.map(|s| format!(" for {}", s.title)).unwrap_or_default(),
+                    surface_facts(s),
+                    ctl.reload
+                ),
+            ))
+        }
+        Hook::SocketCreate => {
+            let family = e.family as u32;
+            let protocol = policy::is_inet(family).then_some(e.protocol);
+            let s = crate::posture::risk::socket_surface(family, protocol);
+            Some((
+                format!("socket {prog} {family} {}", e.protocol),
+                format!(
+                    "speculor: hint: {prog} asked for {}{}, which is cut.{} If this host relies \
+                     on it, allow the program (speculor learn proposes the rule) and reload with \
+                     `{}`.",
+                    names::socket_name(family, protocol),
+                    s.map(|s| format!(" ({})", s.title)).unwrap_or_default(),
+                    surface_facts(s),
+                    ctl.reload
+                ),
+            ))
+        }
+        Hook::FileIoctl => Some((
+            format!("ldisc {prog}"),
+            format!(
+                "speculor: hint: {prog} tried to set a terminal's line discipline ({}), which is \
+                 cut: disciplines such as HDLC, GSM 07.10, SLIP and CAN are kernel code any user \
+                 reaches on a terminal of their own. If this host relies on it (pppd, slattach, \
+                 btattach, ldattach, gpsd), allow the program (speculor learn proposes the rule) \
+                 and reload with `{}`, or set tty_ldisc = false.",
+                names::ldisc_name(e.family),
+                ctl.reload
+            ),
+        )),
         Hook::SocketSetsockopt => Some((
             format!("xtables {prog}"),
             format!(
@@ -2316,12 +2508,40 @@ mod tests {
     use crate::policy::Families;
     use speculor_bpf::guard::{Origin, Tier};
 
+    #[test]
+    fn the_ioctl_hook_is_attached_only_where_line_disciplines_are_cut() {
+        let mut c = cut();
+        assert!(
+            wants_ldisc_hook(false, &Cut::none(), &[]),
+            "no policy: learning sees it"
+        );
+        assert!(
+            wants_ldisc_hook(true, &Cut::none(), &[]),
+            "a policy without [cut] only learns"
+        );
+        c.tty_ldisc = false;
+        assert!(
+            !wants_ldisc_hook(true, &c, &[]),
+            "tty_ldisc = false: no cost on ioctls"
+        );
+        let mut shield = Cut::none();
+        shield.tty_ldisc = true;
+        assert!(
+            wants_ldisc_hook(true, &c, &[(shield, Action::Audit)]),
+            "a shield asks for it"
+        );
+        c.tty_ldisc = true;
+        assert!(wants_ldisc_hook(true, &c, &[]));
+    }
+
     fn cut() -> Cut {
         Cut {
             socket_families: Families::Rare,
             userns: true,
             userns_inside: vec![UsernsOp::NETFILTER],
+            socket_protocols: vec![],
             socket_options: vec![],
+            tty_ldisc: false,
             module_autoload: false,
             risky_modules: vec![],
             blocked_modules: vec!["algif_aead".into()],
@@ -2410,12 +2630,43 @@ mod tests {
             "{text}"
         );
 
+        // A family cut: the hint says what the surface is, who uses it and
+        // what the kernel's fuzzer found in it.
         let family_cut = denied(Hook::SocketCreate, 38, 0, 0);
+        let (_, text) = hint(&family_cut, &Control::pid(7)).unwrap();
         assert!(
-            hint(&family_cut, &Control::pid(7)).is_none(),
-            "no hint for an ordinary family cut"
+            text.contains("AF_ALG (38) (AF_ALG crypto sockets), which is cut")
+                && text.contains("Used by: iwd")
+                && text.contains("syzbot")
+                && text.contains("kill -HUP 7"),
+            "{text}"
         );
         assert!(describe(&family_cut, &ksyms, &users).contains("socket_create AF_ALG (38)"));
+        // A transport cut inside an open family.
+        let sctp = denied(Hook::SocketCreate, 2, 132, 0);
+        assert!(
+            describe(&sctp, &ksyms, &users).contains("socket_create AF_INET/IPPROTO_SCTP (2/132)")
+        );
+        let (_, text) = hint(&sctp, &Control::pid(7)).unwrap();
+        assert!(
+            text.contains("SCTP (over IPv4/IPv6)") && text.contains("telecom"),
+            "{text}"
+        );
+        // A module request: what it opens, and how to load it at boot.
+        let mut kmod = denied(Hook::KernelModuleRequest, 0, 0, 0);
+        kmod.module = "net-pf-2-proto-132-type-1".into();
+        let (_, text) = hint(&kmod, &Control::pid(7)).unwrap();
+        assert!(
+            text.contains("net-pf-2-proto-132-type-1 for SCTP (over IPv4/IPv6)")
+                && text.contains("echo sctp > /etc/modules-load.d/sctp.conf"),
+            "{text}"
+        );
+        assert!(
+            describe(&kmod, &ksyms, &users)
+                .contains("kernel_module_request net-pf-2-proto-132-type-1 for SCTP"),
+            "{}",
+            describe(&kmod, &ksyms, &users)
+        );
     }
 
     #[test]

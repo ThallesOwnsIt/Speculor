@@ -109,14 +109,74 @@ pub fn netlink_protocol_by_name(name: &str) -> Option<i32> {
         .and_then(|p| i32::try_from(p).ok())
 }
 
+/// Line discipline names (`include/uapi/linux/tty.h`), indexed by number.
+const LDISCS: [&str; 31] = [
+    "N_TTY",
+    "N_SLIP",
+    "N_MOUSE",
+    "N_PPP",
+    "N_STRIP",
+    "N_AX25",
+    "N_X25",
+    "N_6PACK",
+    "N_MASC",
+    "N_R3964",
+    "N_PROFIBUS_FDL",
+    "N_IRDA",
+    "N_SMSBLOCK",
+    "N_HDLC",
+    "N_SYNC_PPP",
+    "N_HCI",
+    "N_GIGASET_M101",
+    "N_SLCAN",
+    "N_PPS",
+    "N_V253",
+    "N_CAIF",
+    "N_GSM0710",
+    "N_TI_WL",
+    "N_TRACESINK",
+    "N_TRACEROUTER",
+    "N_NCI",
+    "N_SPEAKUP",
+    "N_NULL",
+    "N_MCTP",
+    "N_DEVELOPMENT",
+    "N_CAN327",
+];
+
+/// A line discipline as a person reads it: `N_HDLC (13)`; -1 is a number
+/// that could not be read.
+pub fn ldisc_name(disc: i32) -> String {
+    match usize::try_from(disc).ok().and_then(|d| LDISCS.get(d)) {
+        Some(n) => format!("{n} ({disc})"),
+        None if disc < 0 => "(number unreadable)".into(),
+        None => format!("number {disc}"),
+    }
+}
+
+/// IPv4 and IPv6 transport protocol names (`include/uapi/linux/in.h`).
+pub fn inet_protocol_name(protocol: i32) -> Option<&'static str> {
+    Some(match protocol {
+        6 => "IPPROTO_TCP",
+        17 => "IPPROTO_UDP",
+        33 => "IPPROTO_DCCP",
+        132 => "IPPROTO_SCTP",
+        136 => "IPPROTO_UDPLITE",
+        262 => "IPPROTO_MPTCP",
+        _ => return None,
+    })
+}
+
 /// A socket as a person reads it: `AF_ALG (38)`, or with a protocol,
-/// `AF_NETLINK/NETLINK_NETFILTER (16/12)`.
+/// `AF_NETLINK/NETLINK_NETFILTER (16/12)`, `AF_INET/IPPROTO_SCTP (2/132)`.
 pub fn socket_name(family: u32, protocol: Option<i32>) -> String {
     match protocol {
         None => format!("{} ({family})", family_name(family)),
         Some(p) => {
             let proto = if family == AF_NETLINK {
                 netlink_protocol_name(p).map(str::to_string)
+            } else if crate::policy::is_inet(family) {
+                inet_protocol_name(p).map(str::to_string)
             } else {
                 None
             };
@@ -312,6 +372,12 @@ mod tests {
             "AF_PACKET protocol 768 (17/768)"
         );
         assert_eq!(socket_name(38, None), "AF_ALG (38)");
+        assert_eq!(socket_name(2, Some(132)), "AF_INET/IPPROTO_SCTP (2/132)");
+        assert_eq!(ldisc_name(13), "N_HDLC (13)");
+        assert_eq!(ldisc_name(21), "N_GSM0710 (21)");
+        assert_eq!(ldisc_name(-1), "(number unreadable)");
+        assert_eq!(ldisc_name(99), "number 99");
+        assert_eq!(socket_name(10, Some(33)), "AF_INET6/IPPROTO_DCCP (10/33)");
     }
 
     #[test]

@@ -392,6 +392,12 @@ pub fn union(a: &Cut, b: &Cut) -> Cut {
             c.socket_options.push(*o);
         }
     }
+    for p in &b.socket_protocols {
+        if !c.socket_protocols.contains(p) {
+            c.socket_protocols.push(*p);
+        }
+    }
+    c.tty_ldisc |= b.tty_ldisc;
     for m in &b.blocked_modules {
         if !c.blocked_modules.contains(m) {
             c.blocked_modules.push(m.clone());
@@ -415,9 +421,12 @@ pub fn cut_in_force(s: &Shield, mods: &Modules, root: &Path) -> (Cut, Option<Str
 pub fn uses(cut: &Cut, op: &Operation) -> bool {
     match op.hook {
         Hook::SocketCreate if op.in_userns => policy::inside_cuts(&cut.userns_inside, op),
-        Hook::SocketCreate => op
-            .family
-            .is_some_and(|f| cut.socket_families.resolve().contains(&f)),
+        Hook::SocketCreate => op.family.is_some_and(|f| {
+            cut.socket_families.resolve().contains(&f)
+                || op.protocol.is_some_and(|p| {
+                    policy::protocol_pairs(&cut.socket_protocols).contains(&(f, p))
+                })
+        }),
         Hook::UsernsCreate => cut.userns,
         Hook::SocketSetsockopt if op.in_userns => cut.userns_inside.contains(&UsernsOp::Xtables),
         Hook::SocketSetsockopt => {
@@ -433,6 +442,7 @@ pub fn uses(cut: &Cut, op: &Operation) -> bool {
                 .any(|b| module_name(b) == module_name(m))
         }),
         Hook::BprmCheck => false,
+        Hook::FileIoctl => cut.tty_ldisc,
     }
 }
 
@@ -473,6 +483,12 @@ pub fn hint_rules(
     }
     if !cut.socket_options.is_empty() {
         ops.push((Hook::SocketSetsockopt, None, None, Some("tcp-ulp".into())));
+    }
+    for (f, p) in policy::protocol_pairs(&cut.socket_protocols) {
+        ops.push((Hook::SocketCreate, Some(f), Some(p), None));
+    }
+    if cut.tty_ldisc {
+        ops.push((Hook::FileIoctl, None, None, None));
     }
     if cut.userns_inside.contains(&UsernsOp::NetSched) {
         ops.push((Hook::NetlinkSend, None, None, None));
@@ -651,6 +667,10 @@ pub fn covered_by(policy: &Cut, shield: &Cut) -> bool {
             .socket_options
             .iter()
             .all(|o| policy.socket_options.contains(o))
+        && (!shield.tty_ldisc || policy.tty_ldisc)
+        && shield.socket_protocols.iter().all(|p| {
+            policy.socket_protocols.contains(p) || p.pairs().iter().all(|(f, _)| fam.contains(f))
+        })
         && shield.blocked_modules.iter().all(|m| {
             policy
                 .blocked_modules
@@ -1297,6 +1317,25 @@ userns_inside = ["net-sched"]
             let err = parse(&bad).unwrap_err();
             assert!(err.contains(why), "{why}: {err}");
         }
+    }
+
+    #[test]
+    fn transport_cuts_are_used_covered_and_hinted() {
+        let mut shield = Cut::none();
+        shield.socket_protocols = vec![policy::SocketProtocol::Sctp];
+        let op = Operation {
+            hook: Hook::SocketCreate,
+            family: Some(10),
+            protocol: Some(132),
+            module: None,
+            in_userns: false,
+        };
+        assert!(uses(&shield, &op));
+        assert!(!uses(&Cut::none(), &op));
+        let mut pol = Cut::none();
+        assert!(!covered_by(&pol, &shield));
+        pol.socket_protocols = vec![policy::SocketProtocol::Sctp, policy::SocketProtocol::Dccp];
+        assert!(covered_by(&pol, &shield));
     }
 
     #[test]
