@@ -113,12 +113,13 @@ check "health ok" grep -q 'health: ok' s1.txt
 check "posture runs" sudo speculor posture
 check "the shield update timer is on" systemctl is-enabled speculor-shield-update.timer
 check "speculor fetch shows the host at a glance" bash -c "/usr/sbin/speculor fetch < /dev/null | grep -q 'speculor@'"
-check "outside a terminal, --version is the plain line scripts read" test "$(/usr/sbin/speculor --version < /dev/null)" = "speculor 0.0.1"
+up=$(dpkg-query -W -f='${Version}' speculor); up=${up%-*}     # the package's upstream version
+check "outside a terminal, --version is the plain line scripts read" test "$(/usr/sbin/speculor --version < /dev/null)" = "speculor $up"
 # script reads stdin, which carries this very script: give it /dev/null.
 script -qc "/usr/sbin/speculor --version" /dev/null > ver.txt 2>&1 < /dev/null
 check "in a terminal, --version shows the mark and what speculor is" grep -q 'cuts the kernel attack surface' ver.txt
 script -qc "sudo speculor status" /dev/null > st-tty.txt 2>&1 < /dev/null
-check "in a terminal, status shows the mark beside the version" grep -q 'speculor.*0.0.1' st-tty.txt
+check "in a terminal, status shows the mark beside the version" grep -q "speculor.*$up" st-tty.txt
 
 echo "== how modprobe loads a module here"
 sudo apt-get install -y -q strace > /dev/null 2>&1

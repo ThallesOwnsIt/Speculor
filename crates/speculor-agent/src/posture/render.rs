@@ -12,12 +12,29 @@ struct Painter {
 }
 
 impl Painter {
+    /// The palette of the brand sheet, by the roles the report gives its
+    /// text: headers, high, medium and low severity, fine, secondary.
     fn paint(&self, code: &str, text: &str) -> String {
-        if self.color {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_string()
+        use crate::brand::{CRITICAL, MIST, OK, PAPER, Rgb, WARN};
+        if !self.color {
+            return text.to_string();
         }
+        let (bold, c): (bool, Rgb) = match code {
+            "1" => (true, PAPER),
+            "1;31" => (true, CRITICAL),
+            "31" => (false, CRITICAL),
+            "33" => (false, WARN),
+            "32" => (false, OK),
+            "36" | "2" => (false, MIST),
+            _ => return format!("\x1b[{code}m{text}\x1b[0m"),
+        };
+        format!(
+            "\x1b[{}38;2;{};{};{}m{text}\x1b[0m",
+            if bold { "1;" } else { "" },
+            c.0,
+            c.1,
+            c.2
+        )
     }
 
     fn header(&self, text: &str) -> String {
@@ -41,16 +58,37 @@ pub fn text(r: &Report, color: bool) -> String {
     let mut out = String::new();
     let host = &r.host;
 
-    let _ = writeln!(
-        out,
+    let title = format!(
         "{}{}",
-        p.header("Speculor posture"),
+        p.header("speculor posture"),
         host.hostname
             .as_deref()
             .map(|h| format!(" · {h}"))
             .unwrap_or_default()
     );
-    let _ = writeln!(out, "Read-only report. Nothing was changed on this host.\n");
+    let note = "Read-only report. Nothing was changed on this host.";
+    if color {
+        // The mark, with the title beside it.
+        let st = crate::brand::Style {
+            color: true,
+            ..crate::brand::Style::detect()
+        };
+        let beside = [
+            String::new(),
+            title,
+            p.paint("2", note),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        for (m, b) in st.mark(crate::brand::MINI).iter().zip(beside.iter()) {
+            let _ = writeln!(out, "{m}    {b}");
+        }
+        out.push('\n');
+    } else {
+        let _ = writeln!(out, "{title}");
+        let _ = writeln!(out, "{note}\n");
+    }
 
     let _ = writeln!(out, "{}", p.header("HOST"));
     let row = |out: &mut String, k: &str, v: &str| {

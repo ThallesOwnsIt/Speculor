@@ -858,6 +858,48 @@ fn validate_plan(plan: &[(Hook, Tier)]) -> io::Result<()> {
     Ok(())
 }
 
+/// The guard's BPF programs, by the names the kernel knows them under.
+const GUARD_PROGRAMS: [&str; 20] = [
+    "t1_socket_create",
+    "t1b_socket_create",
+    "t1_userns_create",
+    "t1b_userns_create",
+    "t1_kernel_module_request",
+    "t1b_kernel_module_request",
+    "t1_kernel_read_file",
+    "t1b_kernel_read_file",
+    "t1_bprm_check",
+    "t1b_bprm_check",
+    "t1_socket_setsockopt",
+    "t1b_socket_setsockopt",
+    "t1_fs_param",
+    "t1b_fs_param",
+    "t1_netlink_send",
+    "t1b_netlink_send",
+    "t1_file_ioctl",
+    "t1b_file_ioctl",
+    "t1_file_ioctl_compat",
+    "t1b_file_ioctl_compat",
+];
+
+/// Whether a program the kernel lists is one of the guard's (the kernel
+/// keeps 15 bytes of a name).
+fn is_guard_program(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    GUARD_PROGRAMS.iter().any(|g| n == g[..g.len().min(15)])
+}
+
+/// Guard programs still in the kernel. After the last descriptor of a link
+/// closes, the kernel detaches it a moment later, from deferred work; until
+/// then the link can no longer be opened by id, but its program can: the
+/// link drops its program only after taking it off the hook. So a program
+/// gone means a hook free.
+pub fn guard_programs_loaded() -> usize {
+    libbpf_rs::query::ProgInfoIter::default()
+        .filter(|p| is_guard_program(&p.name))
+        .count()
+}
+
 /// Whether the kernel has the function `hook` attaches to at `tier`.
 pub fn hook_in_kernel(btf: &Btf<'_>, hook: Hook, tier: Tier) -> bool {
     btf.type_by_name::<BtfType<'_>>(hook.attach_target(tier))
@@ -2079,6 +2121,19 @@ mod tests {
             assert_eq!(e.hook, hook);
             assert_eq!(e.tier, Tier::T1);
         }
+    }
+
+    #[test]
+    fn guard_programs_are_known_by_their_kernel_names() {
+        use std::ffi::OsStr;
+        assert!(is_guard_program(OsStr::new("t1_socket_creat")));
+        assert!(
+            is_guard_program(OsStr::new("t1b_kernel_modu")),
+            "cut at 15 bytes"
+        );
+        assert!(is_guard_program(OsStr::new("t1_fs_param")));
+        assert!(!is_guard_program(OsStr::new("t1b_somebody_el")));
+        assert!(!is_guard_program(OsStr::new("restrict_fs")));
     }
 
     #[test]

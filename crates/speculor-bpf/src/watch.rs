@@ -123,6 +123,10 @@ mod tests {
         let tmp = dir.path().join("tool.new");
         std::fs::write(&tmp, b"v2").unwrap();
         std::fs::rename(&tmp, dir.path().join("tool")).unwrap();
+        // Tests run in parallel threads, and some spawn processes: a fork
+        // while the file was open holds it until the child's exec, so its
+        // close event can come a moment late. Let the burst settle.
+        std::thread::sleep(Duration::from_millis(100));
         assert!(w.wait(Duration::from_secs(1)).unwrap());
         assert!(
             !w.wait(Duration::from_millis(10)).unwrap(),

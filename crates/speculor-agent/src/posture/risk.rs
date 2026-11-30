@@ -143,6 +143,16 @@ pub fn module_surface(name: &str) -> Option<SurfaceInfo> {
 }
 
 /// The surface of a socket family, or of a transport inside one.
+/// A surface by its catalogue name.
+pub fn surface(slug: &str) -> Option<SurfaceInfo> {
+    lookup()
+        .catalogue
+        .surface
+        .iter()
+        .find(|s| s.slug == slug)
+        .map(surface_info)
+}
+
 pub fn socket_surface(family: u32, protocol: Option<i32>) -> Option<SurfaceInfo> {
     protocol
         .and_then(|p| module_surface(&format!("net-pf-{family}-proto-{p}")))

@@ -108,6 +108,14 @@ enum Command {
         #[arg(long, hide = true)]
         duration: Option<u64>,
     },
+    /// Waits until no guard program is attached any more (the package's
+    /// removal uses it: the kernel detaches a moment after the last holder
+    /// lets go). Exit 1 if some are still there after `wait` seconds.
+    #[command(hide = true)]
+    Detached {
+        #[arg(long, default_value_t = 5)]
+        wait: u64,
+    },
     /// speculor at a glance: the mark and this host's state (what `speculor`
     /// alone shows). Status needs root; without it, what any user can see.
     Fetch {
@@ -159,6 +167,20 @@ enum Command {
         learned: PathBuf,
         #[arg(long, default_value = "/etc/speculor/speculor.env")]
         env: PathBuf,
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
+    },
+    /// Review the allow rules with checkboxes: what the policy allows, what
+    /// learning saw each program do, and what each surface is. Writing keeps
+    /// the old policy beside it and reloads speculor. Needs root and a
+    /// terminal.
+    Review {
+        #[arg(long, default_value = "/etc/speculor/policy.toml")]
+        policy: PathBuf,
+        #[arg(long, default_value = "/var/lib/speculor/learned.toml")]
+        learned: PathBuf,
+        #[arg(long, default_value = "/var/lib/speculor/learn-state.json")]
+        state: PathBuf,
         #[arg(long, default_value = control::DEFAULT_SOCKET)]
         control: PathBuf,
     },
@@ -227,7 +249,16 @@ fn main() -> ExitCode {
             write_stdout(&format!("speculor {version}\n"))
         };
     }
-    let cli = Cli::parse();
+    // The help with the mark on top, in a terminal.
+    let style = brand::Style::detect();
+    let mut cmd = <Cli as clap::CommandFactory>::command();
+    if style.color {
+        cmd = cmd.before_help(style.mark(brand::MINI).join("\n"));
+    }
+    let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&cmd.get_matches()) {
+        Ok(c) => c,
+        Err(e) => e.exit(),
+    };
     let Some(command) = cli.command else {
         return write_stdout(&fetch_view(
             &brand::Style::detect(),
@@ -239,9 +270,9 @@ fn main() -> ExitCode {
             let mut report = posture::collect(&SysRoot::at(root));
             if verify {
                 if !report.privileged {
-                    eprintln!(
-                        "speculor: --verify needs root: it loads BPF programs to test each hook"
-                    );
+                    fail(format_args!(
+                        "--verify needs root: it loads BPF programs to test each hook"
+                    ));
                     return ExitCode::from(2);
                 }
                 report.attach_verification(posture::verify::run());
@@ -250,7 +281,7 @@ fn main() -> ExitCode {
                 match serde_json::to_string_pretty(&report) {
                     Ok(s) => s + "\n",
                     Err(e) => {
-                        eprintln!("speculor: cannot encode report: {e}");
+                        fail(format_args!("cannot encode report: {e}"));
                         return ExitCode::from(2);
                     }
                 }
@@ -291,7 +322,7 @@ fn main() -> ExitCode {
             match learn::run(duration, &out, state.as_deref(), started) {
                 Ok((learner, session)) => write_stdout(&learn::text(&learner, &session, &out)),
                 Err(e) => {
-                    eprintln!("speculor: {e}");
+                    fail(format_args!("{e}"));
                     ExitCode::from(2)
                 }
             }
@@ -324,7 +355,9 @@ fn main() -> ExitCode {
                 "text" => journal::Format::Text,
                 "json" => journal::Format::Json,
                 other => {
-                    eprintln!("speculor: --log-format must be text or json, not {other:?}");
+                    fail(format_args!(
+                        "--log-format must be text or json, not {other:?}"
+                    ));
                     return ExitCode::from(2);
                 }
             };
@@ -381,7 +414,9 @@ fn main() -> ExitCode {
                 .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
                 .unwrap_or(u32::MAX);
             if euid != 0 {
-                eprintln!("speculor: report needs root (the journal and the control socket)");
+                fail(format_args!(
+                    "report needs root (the journal and the control socket)"
+                ));
                 return ExitCode::from(2);
             }
             let status = control::request(&control, "status").and_then(|reply| {
@@ -424,9 +459,26 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("speculor: cannot write the report: {e}");
+                    fail(format_args!("cannot write the report: {e}"));
                     ExitCode::from(1)
                 }
+            }
+        }
+        Command::Detached { wait } => {
+            let deadline = std::time::Instant::now() + Duration::from_secs(wait);
+            loop {
+                let n = speculor_bpf::guard::guard_programs_loaded();
+                if n == 0 {
+                    return ExitCode::SUCCESS;
+                }
+                if std::time::Instant::now() >= deadline {
+                    fail(format_args!(
+                        "{n} guard program(s) still loaded after {wait} s \
+                         (another speculor running?)"
+                    ));
+                    return ExitCode::from(1);
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
         Command::Fetch { control } => write_stdout(&fetch_view(&brand::Style::detect(), &control)),
@@ -434,25 +486,25 @@ fn main() -> ExitCode {
             Ok(reply) if json => write_stdout(&reply),
             Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply) {
                 Ok(v) if v.get("ok") == Some(&serde_json::Value::Bool(false)) => {
-                    eprintln!("speculor: {}", v["message"].as_str().unwrap_or(&reply));
+                    fail(format_args!("{}", v["message"].as_str().unwrap_or(&reply)));
                     ExitCode::from(1)
                 }
                 Ok(v) => write_stdout(&status_styled(&v, &brand::Style::detect())),
                 Err(e) => {
-                    eprintln!("speculor: unreadable reply ({e}): {reply}");
+                    fail(format_args!("unreadable reply ({e}): {reply}"));
                     ExitCode::from(2)
                 }
             },
             Err(e) => {
-                eprintln!("speculor: {e}");
+                fail(format_args!("{e}"));
                 ExitCode::from(2)
             }
         },
         Command::Ctl { command, control } => {
             if command == "status" || !control::COMMANDS.contains(&command.as_str()) {
-                eprintln!(
-                    "speculor: ctl takes reload, relax, restore, snapshot or canary, not {command:?}"
-                );
+                fail(format_args!(
+                    "ctl takes reload, relax, restore, snapshot or canary, not {command:?}"
+                ));
                 return ExitCode::from(2);
             }
             match control::request(&control, &command) {
@@ -462,12 +514,12 @@ fn main() -> ExitCode {
                     if v["ok"] == serde_json::Value::Bool(true) {
                         write_stdout(&format!("{msg}\n"))
                     } else {
-                        eprintln!("speculor: {msg}");
+                        fail(format_args!("{msg}"));
                         ExitCode::from(1)
                     }
                 }
                 Err(e) => {
-                    eprintln!("speculor: {e}");
+                    fail(format_args!("{e}"));
                     ExitCode::from(2)
                 }
             }
@@ -475,6 +527,12 @@ fn main() -> ExitCode {
         Command::Policy {
             action: PolicyCommand::Check { file },
         } => policy_check(&file),
+        Command::Review {
+            policy,
+            learned,
+            state,
+            control,
+        } => review(policy, learned, state, &control),
     }
 }
 
@@ -504,7 +562,7 @@ fn run_agent(policy: &Path, opts: enforce::Options) -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("speculor: {e}");
+            fail(format_args!("{e}"));
             ExitCode::from(2)
         }
     }
@@ -514,14 +572,14 @@ fn shield_check(file: &Path) -> ExitCode {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("speculor: {}: {e}", file.display());
+            fail(format_args!("{}: {e}", file.display()));
             return ExitCode::from(2);
         }
     };
     let s = match shield::parse(&text) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("speculor: {}: {e}", file.display());
+            fail(format_args!("{}: {e}", file.display()));
             return ExitCode::from(1);
         }
     };
@@ -638,7 +696,9 @@ fn shield_update(url: &str, store: &Path, anchor: &Path, control: &Path) -> Exit
     let _ = std::fs::remove_dir_all(&scratch);
     let result = match fetch::fetch_bundle(url, &scratch) {
         Err(e) => {
-            eprintln!("speculor: cannot fetch the shields, nothing changed: {e}");
+            fail(format_args!(
+                "cannot fetch the shields, nothing changed: {e}"
+            ));
             ExitCode::from(1)
         }
         Ok(version) if fetch::same_as(&scratch, &shield::Store::new(store).bundle()) => {
@@ -655,10 +715,10 @@ fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> 
     let anchor = match shield::load_anchor(anchor) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!(
-                "speculor: no root of trust ({e}); this build has none yet (the key ceremony is \
+            fail(format_args!(
+                "no root of trust ({e}); this build has none yet (the key ceremony is \
                  pending), or pass --anchor"
-            );
+            ));
             return ExitCode::from(2);
         }
     };
@@ -687,9 +747,20 @@ fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> 
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("speculor: bundle refused, nothing changed: {e}");
+            fail(format_args!("bundle refused, nothing changed: {e}"));
             ExitCode::from(1)
         }
+    }
+}
+
+/// An error for people, on stderr: `speculor: <message>`, with the critical
+/// color and a cross in a terminal (never the accent, which is not an error).
+fn fail(msg: std::fmt::Arguments<'_>) {
+    let st = brand::Style::detect_stderr();
+    if st.color {
+        eprintln!("{} {msg}", st.paint(brand::CRITICAL, "\u{2715} speculor:"));
+    } else {
+        eprintln!("speculor: {msg}");
     }
 }
 
@@ -1122,11 +1193,108 @@ fn status_text(v: &serde_json::Value) -> String {
     out
 }
 
+/// `speculor review`: the screen, then the writing and the reload, on the
+/// normal terminal again.
+fn review(policy: PathBuf, learned: PathBuf, state: PathBuf, control: &Path) -> ExitCode {
+    use speculor_agent::review::{self, Review, Sources, ui};
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        fail(format_args!(
+            "review needs a terminal; without one, edit {} and check it with \
+             speculor policy check",
+            policy.display()
+        ));
+        return ExitCode::from(2);
+    }
+    let euid = std::fs::metadata("/proc/self")
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+        .unwrap_or(u32::MAX);
+    if euid != 0 {
+        fail(format_args!(
+            "review needs root: it reads what speculor learned and writes the policy"
+        ));
+        return ExitCode::from(2);
+    }
+    let rev = match Review::load(&Sources {
+        policy: policy.clone(),
+        learned,
+        state,
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            fail(format_args!("{e}"));
+            return ExitCode::from(1);
+        }
+    };
+    let mode = control::request(control, "status")
+        .ok()
+        .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
+        .and_then(|v| v["mode"].as_str().map(str::to_string));
+    let ctx = ui::Context {
+        host: std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_string())
+            .unwrap_or_default(),
+        mode,
+    };
+    let text = match ui::run(rev, ctx) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            println!("speculor: nothing written");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            fail(format_args!("the terminal: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    match review::write_policy(&policy, &text) {
+        Ok(w) => {
+            match &w.backup {
+                Some(b) => println!(
+                    "speculor: wrote {} (the previous one: {})",
+                    policy.display(),
+                    b.display()
+                ),
+                None => println!("speculor: wrote {}", policy.display()),
+            }
+            for p in &w.problems {
+                println!("speculor: {p} (it matches nothing now: denied as if absent)");
+            }
+        }
+        Err(e) => {
+            fail(format_args!("{e}"));
+            return ExitCode::from(1);
+        }
+    }
+    match control::request(control, "reload") {
+        Ok(reply) => {
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+            let msg = v["message"].as_str().unwrap_or(reply.trim()).to_string();
+            if v["ok"] == serde_json::Value::Bool(true) {
+                println!("speculor: {msg}");
+                ExitCode::SUCCESS
+            } else {
+                fail(format_args!(
+                    "the policy is written but speculor refused it ({msg}); it keeps the \
+                     one it had: fix the file or put the .bak back, then speculor ctl reload"
+                ));
+                ExitCode::from(1)
+            }
+        }
+        Err(e) => {
+            fail(format_args!(
+                "the policy is written, but speculor could not be told ({e}); it takes \
+                 effect when the service starts or on speculor ctl reload"
+            ));
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn policy_check(file: &Path) -> ExitCode {
     let pol = match policy::load_policy(file) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("speculor: {e}");
+            fail(format_args!("{e}"));
             return ExitCode::from(2);
         }
     };
@@ -1197,7 +1365,7 @@ fn policy_check(file: &Path) -> ExitCode {
     let mut resolver = match Resolver::new(pol.allow) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("speculor: {e}");
+            fail(format_args!("{e}"));
             return ExitCode::from(2);
         }
     };
@@ -1273,7 +1441,7 @@ fn write_stdout(text: &str) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("speculor: cannot write output: {e}");
+            fail(format_args!("cannot write output: {e}"));
             ExitCode::from(2)
         }
     }

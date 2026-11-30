@@ -79,6 +79,7 @@ case "$1" in
 
 speculor is installed. It only learns until a policy exists: nothing is denied.
   sudo speculor status                      what it does now
+  sudo speculor review                      what it saw, with boxes to allow; writes the policy
   sudo less /var/lib/speculor/learned.toml  candidate policy, rewritten every minute
   sudo speculor report                      one file with what is needed to report a problem
 Signed shields are fetched daily (speculor-shield-update.timer); now: sudo speculor shield update

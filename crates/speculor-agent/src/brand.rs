@@ -58,6 +58,16 @@ impl Style {
         }
     }
 
+    /// For stderr: color only if stderr is a terminal (and no NO_COLOR).
+    pub fn detect_stderr() -> Self {
+        let tty = std::io::stderr().is_terminal();
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        Self {
+            color: tty && !no_color,
+            ..Self::detect()
+        }
+    }
+
     pub fn paint(&self, c: Rgb, s: &str) -> String {
         if self.color && !s.is_empty() {
             format!("\x1b[38;2;{};{};{}m{s}\x1b[0m", c.0, c.1, c.2)

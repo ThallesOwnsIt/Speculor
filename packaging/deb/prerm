@@ -14,6 +14,9 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     i=$((i + 1))
   done
   [ "${n:-0}" = 0 ] || echo "speculor: systemd still holds $n of its programs; they go when systemd releases them" >&2
+  # The kernel detaches a link a moment after its last descriptor closes:
+  # removal is done once nothing is attached.
+  /usr/sbin/speculor detached --wait 5 || true
   systemctl disable speculor.service || true
   systemctl disable --now speculor-shield-update.timer 2>/dev/null || true
 fi

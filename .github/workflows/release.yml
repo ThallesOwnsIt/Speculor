@@ -1,0 +1,94 @@
+name: release
+
+# A tag vX.Y.Z builds the .deb and opens a DRAFT release with it and its
+# SHA256SUMS. The maintainer checks it, signs SHA256SUMS with their SSH
+# signing key, the one GitHub publishes for them (scripts/release-sign.sh),
+# and only then publishes it.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    # Built on Ubuntu 22.04 (glibc 2.35): the package installs on Ubuntu
+    # 22.04 and newer and on Debian 12 and newer. In a container, so it does
+    # not depend on how long GitHub keeps a 22.04 runner.
+    container: ubuntu:22.04
+    steps:
+      - name: Build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -y -q build-essential pkg-config libelf-dev zlib1g-dev curl ca-certificates gnupg git
+          # clang from apt.llvm.org: the BPF build passes flags only recent clang knows.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm.asc
+          gpg --show-keys --with-colons /tmp/llvm.asc | grep -q '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:' \
+            || { echo "apt.llvm.org key fingerprint mismatch"; exit 1; }
+          install -m 0644 /tmp/llvm.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-23 main" > /etc/apt/sources.list.d/llvm.list
+          apt-get update -q
+          apt-get install -y -q clang-23
+          ln -sf /usr/bin/clang-23 /usr/local/bin/clang
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y -q --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v5
+      - name: The tag is the version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $v"; exit 1; }
+      - name: Build the package
+        run: |
+          rustup toolchain install     # the one rust-toolchain.toml pins
+          scripts/build-deb.sh --out dist --revision 1
+          cd dist && sha256sum -- *.deb > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    needs: deb
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: Draft release (published by the maintainer once signed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          deb=$(cd dist && ls -- *.deb)
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          owner=${GITHUB_REPOSITORY%%/*}
+          cat > notes.md <<EOF
+          Pre-alpha. For Ubuntu 22.04 and newer and Debian 12 and newer, amd64, on a kernel with BTF.
+          After installing, speculor only learns: it denies nothing until a policy exists.
+
+          Download, check, install:
+
+          \`\`\`sh
+          curl -fL -O $base/$deb -O $base/SHA256SUMS -O $base/SHA256SUMS.sig
+          # SHA256SUMS is signed with the maintainer's SSH signing key, the one GitHub publishes:
+          curl -fsS https://api.github.com/users/$owner/ssh_signing_keys | grep -o '"key": *"[^"]*"' | cut -d'"' -f4 | sed 's/^/speculor-release /' > allowed_signers
+          ssh-keygen -Y verify -f allowed_signers -I speculor-release -n file -s SHA256SUMS.sig < SHA256SUMS
+          sha256sum -c SHA256SUMS
+          sudo apt install ./$deb
+          \`\`\`
+
+          Then: \`sudo speculor status\`, and once it has seen the host work for a while
+          (a reboot, an upgrade), \`sudo speculor review\` to choose what stays allowed.
+          To report a problem: \`sudo speculor report\` writes one file with what is needed.
+          EOF
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft \
+            --title "speculor $v" --notes-file notes.md dist/*.deb dist/SHA256SUMS

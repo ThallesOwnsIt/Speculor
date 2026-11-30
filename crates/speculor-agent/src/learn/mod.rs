@@ -357,6 +357,14 @@ pub struct Learner {
 }
 
 impl Learner {
+    /// A learner holding what earlier sessions recorded (the learning state),
+    /// to propose rules from it without watching anything.
+    pub fn with_prior(observations: Vec<Observation>) -> Self {
+        let mut l = Self::new();
+        l.prior = observations;
+        l
+    }
+
     pub fn new() -> Self {
         Self {
             cgroups: names::cgroup_tree(),
