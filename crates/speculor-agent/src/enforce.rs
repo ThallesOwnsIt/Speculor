@@ -582,13 +582,14 @@ impl Agent<'_> {
         }
         self.hooks_said = Some(want);
         let what = if want {
-            "now cuts terminal line disciplines, so the file_ioctl hook must be attached"
+            "terminal line disciplines are now cut (by the policy or a shield), so the file_ioctl \
+             hook must be attached"
         } else {
-            "no longer cuts terminal line disciplines, so the file_ioctl hook and its cost on \
-             every ioctl can go"
+            "terminal line disciplines are no longer cut by the policy or any shield, so the \
+             file_ioctl hook and its cost on every ioctl can go"
         };
         let msg = format!(
-            "{} speculor: the policy {what}. {}",
+            "{} speculor: {what}. {}",
             names::utc(SystemTime::now()),
             if exit {
                 "Restarting so systemd starts speculor with the new set of hooks; the programs it \

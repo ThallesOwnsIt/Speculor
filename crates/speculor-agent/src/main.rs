@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use speculor_agent::posture::{self, render, sysroot::SysRoot};
-use speculor_agent::{brand, control, enforce, journal, learn, policy, report, shield};
+use speculor_agent::{brand, control, enforce, fetch, journal, learn, policy, report, shield};
 use speculor_bpf::allowlist::{Resolver, Service};
 use speculor_bpf::guard::{Hook, Tier};
 
@@ -14,11 +14,12 @@ use speculor_bpf::guard::{Hook, Tier};
 #[command(
     name = "speculor",
     version,
-    about = "Shields Linux servers from exploitation."
+    about = "Cuts the kernel attack surface your server does not use. No reboot."
 )]
 struct Cli {
+    /// Without one: speculor at a glance (`speculor fetch`).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -107,6 +108,12 @@ enum Command {
         #[arg(long, hide = true)]
         duration: Option<u64>,
     },
+    /// speculor at a glance: the mark and this host's state (what `speculor`
+    /// alone shows). Status needs root; without it, what any user can see.
+    Fetch {
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
+    },
     /// Show what the running daemon does: mode, policy, hooks and their last
     /// self-test, decisions, learning. Needs root.
     Status {
@@ -126,13 +133,13 @@ enum Command {
         #[arg(long, default_value = control::DEFAULT_SOCKET)]
         control: PathBuf,
     },
-    /// Shields: import a signed bundle (checked against the root of trust,
-    /// never older than what was accepted), which the daemon then applies.
+    /// Shields: fetch the published ones or import a signed bundle (checked
+    /// against the root of trust, never older than what was accepted),
+    /// which the daemon then applies.
     Shield {
         #[command(subcommand)]
         action: ShieldCommand,
     },
-    /// Work with allow-rule policy files.
     /// Write one file with what is needed to look into a problem: this host,
     /// the service, its status, posture, policy and recent journal. Nothing
     /// is sent anywhere; read the file before sending it. Needs root.
@@ -155,6 +162,7 @@ enum Command {
         #[arg(long, default_value = control::DEFAULT_SOCKET)]
         control: PathBuf,
     },
+    /// Work with allow-rule policy files.
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
@@ -174,6 +182,20 @@ enum ShieldCommand {
     Import {
         /// The bundle directory (timestamp.json, feed.json, shields/...).
         bundle: PathBuf,
+        #[arg(long, default_value = shield::DEFAULT_STORE)]
+        store: PathBuf,
+        #[arg(long, default_value = shield::DEFAULT_ANCHOR)]
+        anchor: PathBuf,
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
+    },
+    /// Fetch the published shields (over HTTPS) and import them when they
+    /// changed; the running daemon reloads. A timer runs it daily. Needs
+    /// root.
+    Update {
+        /// Where the bundle is published (https://, or file:/// for a mirror).
+        #[arg(long, env = "SPECULOR_SHIELDS_URL", default_value = fetch::DEFAULT_URL)]
+        url: String,
         #[arg(long, default_value = shield::DEFAULT_STORE)]
         store: PathBuf,
         #[arg(long, default_value = shield::DEFAULT_ANCHOR)]
@@ -206,7 +228,13 @@ fn main() -> ExitCode {
         };
     }
     let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return write_stdout(&fetch_view(
+            &brand::Style::detect(),
+            Path::new(control::DEFAULT_SOCKET),
+        ));
+    };
+    match command {
         Command::Posture { json, verify, root } => {
             let mut report = posture::collect(&SysRoot::at(root));
             if verify {
@@ -330,6 +358,15 @@ fn main() -> ExitCode {
                     control,
                 },
         } => shield_import(&bundle, &store, &anchor, &control),
+        Command::Shield {
+            action:
+                ShieldCommand::Update {
+                    url,
+                    store,
+                    anchor,
+                    control,
+                },
+        } => shield_update(&url, &store, &anchor, &control),
         Command::Report {
             out,
             since,
@@ -392,6 +429,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Fetch { control } => write_stdout(&fetch_view(&brand::Style::detect(), &control)),
         Command::Status { json, control } => match control::request(&control, "status") {
             Ok(reply) if json => write_stdout(&reply),
             Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply) {
@@ -558,6 +596,9 @@ fn shield_check(file: &Path) -> ExitCode {
                 .clone()
                 .unwrap_or_else(|| format!("uid {}", h.euid.unwrap_or(0)))
         );
+        if !h.cuts.is_empty() {
+            println!("    only for: {}", h.cuts.join(", "));
+        }
     }
     if s.all_kernels {
         println!("  kernels: every kernel");
@@ -588,6 +629,26 @@ fn shield_check(file: &Path) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Fetches the published bundle next to the store, then imports it like a
+/// bundle carried by hand, unless it is what the store holds already.
+fn shield_update(url: &str, store: &Path, anchor: &Path, control: &Path) -> ExitCode {
+    let scratch = store.with_extension("fetch");
+    let _ = std::fs::remove_dir_all(&scratch);
+    let result = match fetch::fetch_bundle(url, &scratch) {
+        Err(e) => {
+            eprintln!("speculor: cannot fetch the shields, nothing changed: {e}");
+            ExitCode::from(1)
+        }
+        Ok(version) if fetch::same_as(&scratch, &shield::Store::new(store).bundle()) => {
+            println!("speculor: shields up to date (feed {version}, {url})");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => shield_import(&scratch, store, anchor, control),
+    };
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
 }
 
 fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> ExitCode {
@@ -630,6 +691,179 @@ fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> 
             ExitCode::from(1)
         }
     }
+}
+
+/// `speculor fetch`: the mark with a panel of this host's state beside it
+/// (80 columns and more), under it (narrower), or the panel alone outside a
+/// terminal.
+fn fetch_view(style: &brand::Style, control: &Path) -> String {
+    let status = control::request(control, "status")
+        .ok()
+        .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
+        .filter(|v| v.get("ok") != Some(&serde_json::Value::Bool(false)));
+    let panel = fetch_panel(style, status.as_ref());
+    if !style.color {
+        return panel.join("\n") + "\n";
+    }
+    let mut out = String::new();
+    match style.width {
+        Some(w) if w < 24 => out += &format!("{}\n", style.paint(brand::SIGNAL, "speculor")),
+        Some(w) if w < 80 => {
+            for l in style.mark(brand::MINI) {
+                out += &format!("{l}\n");
+            }
+            out.push('\n');
+            for l in &panel {
+                out += &format!("{l}\n");
+            }
+        }
+        _ => {
+            let mark = style.mark(brand::FETCH);
+            let widths: Vec<usize> = brand::FETCH
+                .iter()
+                .map(|(t, _)| t.chars().count())
+                .collect();
+            let rows = mark.len().max(panel.len() + 1);
+            for i in 0..rows {
+                let (m, w) = match (mark.get(i), widths.get(i)) {
+                    (Some(m), Some(w)) => (m.as_str(), *w),
+                    _ => ("", 0),
+                };
+                let p = i
+                    .checked_sub(1)
+                    .and_then(|j| panel.get(j))
+                    .map_or("", String::as_str);
+                out += &format!("{m}{}   {p}\n", " ".repeat(46usize.saturating_sub(w)));
+            }
+        }
+    }
+    out
+}
+
+/// The lines of the fetch panel.
+fn fetch_panel(st: &brand::Style, status: Option<&serde_json::Value>) -> Vec<String> {
+    use brand::{MIST, OK, PAPER, SIGNAL, WARN};
+    let read = |p: &str| {
+        std::fs::read_to_string(p)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let host = read("/proc/sys/kernel/hostname");
+    let row = |label: &str, value: String| {
+        format!("{}  {value}", st.paint(SIGNAL, &format!("{label:<8}")))
+    };
+    let uptime = read("/proc/uptime")
+        .split_whitespace()
+        .next()
+        .and_then(|u| u.parse::<f64>().ok())
+        .map(|u| {
+            let u = u as u64;
+            format!("{}d {:02}h", u / 86_400, u % 86_400 / 3600)
+        })
+        .unwrap_or_default();
+    let mut v = vec![
+        format!(
+            "{}{}{}",
+            st.paint(SIGNAL, "speculor"),
+            st.paint(MIST, "@"),
+            st.paint(PAPER, &host)
+        ),
+        st.paint(MIST, &"\u{2500}".repeat(21)),
+    ];
+    let version = env!("CARGO_PKG_VERSION");
+    match status {
+        Some(s) => {
+            let mode = s["mode"].as_str().unwrap_or("?");
+            v.push(row("agent", format!("{version} \u{00b7} {mode}")));
+            v.push(row("kernel", read("/proc/sys/kernel/osrelease")));
+            v.push(row(
+                "host",
+                format!("{host} \u{00b7} {}", std::env::consts::ARCH),
+            ));
+            v.push(row("uptime", uptime));
+            let hooks = s["hooks"].as_array().cloned().unwrap_or_default();
+            let proven = hooks
+                .iter()
+                .filter(|h| h["working"] == serde_json::Value::Bool(true))
+                .count();
+            let tier = hooks
+                .first()
+                .and_then(|h| h["tier"].as_str())
+                .unwrap_or("?");
+            let hooks_text = format!("{proven} of {} proven ({tier})", hooks.len());
+            v.push(row(
+                "hooks",
+                if proven == hooks.len() {
+                    st.paint(OK, &hooks_text)
+                } else {
+                    st.paint(WARN, &hooks_text)
+                },
+            ));
+            let cuts = s["cuts"].as_array().map_or(0, Vec::len);
+            v.push(row("cuts", format!("{cuts} in the policy")));
+            let shields = s["shields"]["shields"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let count = |m: &str| {
+                shields
+                    .iter()
+                    .filter(|x| x["mode"].as_str() == Some(m))
+                    .count()
+            };
+            v.push(row(
+                "shields",
+                format!(
+                    "{} enforcing \u{00b7} {} in audit \u{00b7} {} off",
+                    count("enforcing"),
+                    count("audit"),
+                    count("off")
+                ),
+            ));
+            if let Some(n) = s["learning"]["observations"].as_u64() {
+                v.push(row("learned", format!("{n} observations")));
+            }
+            let degraded = s["degraded"].as_array().is_some_and(|d| !d.is_empty());
+            v.push(row(
+                "health",
+                if degraded {
+                    st.paint(WARN, "! degraded (speculor status)")
+                } else {
+                    st.paint(OK, "\u{2713} ok")
+                },
+            ));
+        }
+        None => {
+            v.push(row(
+                "agent",
+                format!("{version} \u{00b7} status needs root and a running service"),
+            ));
+            v.push(row("kernel", read("/proc/sys/kernel/osrelease")));
+            v.push(row(
+                "host",
+                format!("{host} \u{00b7} {}", std::env::consts::ARCH),
+            ));
+            v.push(row("uptime", uptime));
+        }
+    }
+    if st.color {
+        v.push(String::new());
+        let strip: String = [
+            brand::Rgb(0x0B, 0x0D, 0x10),
+            brand::CRITICAL,
+            OK,
+            SIGNAL,
+            brand::Rgb(0x6F, 0x9B, 0xC4),
+            brand::Rgb(0xB4, 0x8E, 0xAD),
+            brand::Rgb(0x79, 0xB8, 0xB4),
+            PAPER,
+        ]
+        .iter()
+        .map(|c| st.paint(*c, "\u{2588}\u{2588}\u{2588}"))
+        .collect();
+        v.push(strip);
+    }
+    v
 }
 
 /// `speculor status` in a terminal: the mark with who and where beside it,

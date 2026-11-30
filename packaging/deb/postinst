@@ -60,17 +60,28 @@ case "$1" in
       if [ -z "$2" ]; then
         systemctl enable speculor.service || true
         systemctl start speculor.service || true
+        systemctl enable --now speculor-shield-update.timer || true
       else
         systemctl try-restart speculor.service || true
+        # Packages before 0.0.1-6 had no shield updates: turn them on once.
+        if dpkg --compare-versions "$2" lt 0.0.1-6; then
+          systemctl enable --now speculor-shield-update.timer || true
+        fi
       fi
     fi
     if [ -z "$2" ]; then
+      # The mark, in a terminal (apt hands dpkg one); nothing elsewhere.
+      if [ -t 1 ]; then
+        echo
+        /usr/sbin/speculor --version || true
+      fi
       cat <<'STEPS'
 
 speculor is installed. It only learns until a policy exists: nothing is denied.
   sudo speculor status                      what it does now
   sudo less /var/lib/speculor/learned.toml  candidate policy, rewritten every minute
   sudo speculor report                      one file with what is needed to report a problem
+Signed shields are fetched daily (speculor-shield-update.timer); now: sudo speculor shield update
 STEPS
       [ -e /usr/share/speculor/root.json ] || echo "Note: this build carries no root of trust; shields cannot be imported." >&2
     fi

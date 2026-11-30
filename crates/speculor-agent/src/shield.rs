@@ -146,6 +146,34 @@ pub struct Hint {
     pub unit: Option<String>,
     #[serde(default)]
     pub euid: Option<u32>,
+    /// The `[cut]` entries it is for (`tty_ldisc`, `socket_protocols`...);
+    /// empty: every one. A shield that cuts several things says which one
+    /// each program needs, so a program is allowed nothing more.
+    #[serde(default)]
+    pub cuts: Vec<String>,
+}
+
+/// The `[cut]` entries an allow hint can name.
+pub const HINT_CUTS: [&str; 6] = [
+    "socket_families",
+    "userns",
+    "userns_inside",
+    "socket_options",
+    "socket_protocols",
+    "tty_ldisc",
+];
+
+/// Whether `cut` has something under `key`.
+fn cut_has(cut: &Cut, key: &str) -> bool {
+    match key {
+        "socket_families" => !cut.socket_families.resolve().is_empty(),
+        "userns" => cut.userns,
+        "userns_inside" => !cut.userns_inside.is_empty(),
+        "socket_options" => !cut.socket_options.is_empty(),
+        "socket_protocols" => !cut.socket_protocols.is_empty(),
+        "tty_ldisc" => cut.tty_ldisc,
+        _ => false,
+    }
 }
 
 /// The fallback cut and what triggers it.
@@ -295,6 +323,22 @@ pub fn parse(text: &str) -> Result<Shield, String> {
         }
     };
     for h in &f.allow_hint {
+        for c in &h.cuts {
+            if !HINT_CUTS.contains(&c.as_str()) {
+                return Err(format!(
+                    "{}: allow hint {}: cuts names [cut] entries ({}), not {c:?}",
+                    f.id,
+                    h.name,
+                    HINT_CUTS.join(", ")
+                ));
+            }
+            if !cut_has(&cut, c) && !fallback.as_ref().is_some_and(|fb| cut_has(&fb.cut, c)) {
+                return Err(format!(
+                    "{}: allow hint {}: this shield cuts nothing under {c}",
+                    f.id, h.name
+                ));
+            }
+        }
         if !speculor_shield::metadata::valid_name(&h.name)
             || h.exe.is_empty()
             || h.exe.iter().any(|p| !p.is_absolute())
@@ -463,35 +507,48 @@ pub fn hint_rules(
             .iter()
             .any(|r| *r == format!("{}:{name}", s.id) || *r == format!("{}:*", s.id))
     };
-    let mut ops: Vec<HintOp> = Vec::new();
+    // Each operation with the [cut] entry it comes from.
+    let mut ops: Vec<(&str, HintOp)> = Vec::new();
     for f in cut.socket_families.resolve() {
-        ops.push((Hook::SocketCreate, Some(f), None, None));
+        ops.push(("socket_families", (Hook::SocketCreate, Some(f), None, None)));
     }
     if cut.userns {
-        ops.push((Hook::UsernsCreate, None, None, None));
+        ops.push(("userns", (Hook::UsernsCreate, None, None, None)));
     }
     for (f, p) in policy::inside_sockets(&cut.userns_inside) {
         ops.push((
-            Hook::SocketCreate,
-            Some(f),
-            Some(p.unwrap_or(-1)).filter(|p| *p >= 0),
-            None,
+            "userns_inside",
+            (
+                Hook::SocketCreate,
+                Some(f),
+                Some(p.unwrap_or(-1)).filter(|p| *p >= 0),
+                None,
+            ),
         ));
     }
     if cut.userns_inside.contains(&UsernsOp::Xtables) {
-        ops.push((Hook::SocketSetsockopt, None, None, Some("xtables".into())));
+        ops.push((
+            "userns_inside",
+            (Hook::SocketSetsockopt, None, None, Some("xtables".into())),
+        ));
     }
     if !cut.socket_options.is_empty() {
-        ops.push((Hook::SocketSetsockopt, None, None, Some("tcp-ulp".into())));
+        ops.push((
+            "socket_options",
+            (Hook::SocketSetsockopt, None, None, Some("tcp-ulp".into())),
+        ));
     }
     for (f, p) in policy::protocol_pairs(&cut.socket_protocols) {
-        ops.push((Hook::SocketCreate, Some(f), Some(p), None));
+        ops.push((
+            "socket_protocols",
+            (Hook::SocketCreate, Some(f), Some(p), None),
+        ));
     }
     if cut.tty_ldisc {
-        ops.push((Hook::FileIoctl, None, None, None));
+        ops.push(("tty_ldisc", (Hook::FileIoctl, None, None, None)));
     }
     if cut.userns_inside.contains(&UsernsOp::NetSched) {
-        ops.push((Hook::NetlinkSend, None, None, None));
+        ops.push(("userns_inside", (Hook::NetlinkSend, None, None, None)));
     }
     let mut v = Vec::new();
     for h in s.allow_hint.iter().filter(|h| !refused(&h.name)) {
@@ -502,7 +559,10 @@ pub fn hint_rules(
             std::fs::canonicalize(root.join(p.strip_prefix("/").unwrap_or(p)))
                 .is_ok_and(|real| seen.insert(real))
         }) {
-            for (hook, family, protocol, module) in &ops {
+            for (_, (hook, family, protocol, module)) in ops
+                .iter()
+                .filter(|(key, _)| h.cuts.is_empty() || h.cuts.iter().any(|c| c == key))
+            {
                 let spec = AllowSpec {
                     hook: *hook,
                     family: *family,
@@ -1077,7 +1137,7 @@ impl Store {
         Self { dir: dir.into() }
     }
 
-    fn bundle(&self) -> PathBuf {
+    pub fn bundle(&self) -> PathBuf {
         self.dir.join("bundle")
     }
 
@@ -1313,6 +1373,53 @@ userns_inside = ["net-sched"]
                 "threat and severity",
             ),
             (COPY_FAIL.replace("kind = \"flaw\"\n", ""), "kind"),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_hint_is_for_the_cuts_it_names_only() {
+        let text = r#"
+id = "c2"
+kind = "class"
+title = "t"
+rationale = "r"
+expires = "2027-11-30T00:00:00Z"
+[applies]
+all = true
+[cut]
+socket_protocols = ["sctp", "dccp"]
+tty_ldisc = true
+[[allow_hint]]
+name = "ldattach"
+euid = 0
+exe = ["/usr/sbin/ldattach"]
+cuts = ["tty_ldisc"]
+"#;
+        let s = parse(text).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("usr/sbin")).unwrap();
+        std::fs::write(root.path().join("usr/sbin/ldattach"), "").unwrap();
+        let rules = hint_rules(&s, &s.cut, &ShieldSettings::default(), root.path());
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].1.hook, Hook::FileIoctl);
+        // Without `cuts`, every operation of the shield (as before).
+        let all = parse(&text.replace("cuts = [\"tty_ldisc\"]\n", "")).unwrap();
+        assert_eq!(
+            hint_rules(&all, &all.cut, &ShieldSettings::default(), root.path()).len(),
+            5
+        );
+        for (bad, why) in [
+            (
+                text.replace("cuts = [\"tty_ldisc\"]", "cuts = [\"ldisc\"]"),
+                "names [cut] entries",
+            ),
+            (
+                text.replace("cuts = [\"tty_ldisc\"]", "cuts = [\"socket_options\"]"),
+                "cuts nothing under socket_options",
+            ),
         ] {
             let err = parse(&bad).unwrap_err();
             assert!(err.contains(why), "{why}: {err}");

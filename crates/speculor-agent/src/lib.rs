@@ -8,6 +8,7 @@ pub mod brand;
 mod brand_marks;
 pub mod control;
 pub mod enforce;
+pub mod fetch;
 pub mod journal;
 pub mod learn;
 pub mod policy;

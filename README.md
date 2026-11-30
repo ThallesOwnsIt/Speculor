@@ -1,26 +1,36 @@
-# Speculor
+# speculor
 
-> Patch when you can. Speculor until then.
+> Cut the kernel attack surface your server does not use. No reboot.
 
-Speculor is an agent for Linux servers that blocks malicious activity. It
-covers two things:
+speculor learns which parts of the Linux kernel a server actually uses
+(socket families and transports, user namespaces and what runs inside them,
+module autoload, terminal line disciplines) and cuts the rest, with BPF
+security hooks that prove they work. A flaw in code the server can no longer
+reach cannot be exploited through it, whether anyone knows about that flaw
+yet or not.
 
-- exploitation of known flaws, from disclosure until a fix is *running*, and
-  indefinitely on systems that will never be patched;
-- the post-exploitation techniques that unknown flaws converge on.
+- **Learned, not guessed.** It watches first and denies nothing; the policy
+  it proposes comes from what the host does, and it is rehearsed before
+  anything is enforced.
+- **Live.** No reboot and no kernel module. A crash, restart or upgrade of
+  the service leaves no gap.
+- **Explained.** Every denial names the surface, who uses it and how to
+  allow it. Decision lines name surfaces, never CVEs.
+- **Shields.** Signed updates of the cuts, sent to hosts: mostly surfaces
+  the risk model points at, sometimes a narrow cut for a disclosed flaw until
+  the kernel has the fix.
 
-Protection comes as shields: signed, declarative policies enforced by a small,
-fixed set of BPF programs. Each shield is scoped to what it protects. A shield
-that targets a specific flaw retires itself once the host is no longer
-vulnerable.
+What it is not: it does not patch the kernel, and nothing can promise
+protection against every unknown flaw. It shrinks what an attacker can
+reach. Keep updating your kernel.
 
 ## Status
 
-Pre-alpha. Nothing blocks anything unless `speculor enforce` runs, in the
-foreground or as the `speculor` systemd service (see Install). As a service,
-its programs are held by systemd across a crash, restart or upgrade, with no
-gap; stopping the service detaches everything. Run by hand, exiting detaches
-everything.
+Pre-alpha. Installed from the .deb, the `speculor` service only learns until
+a policy exists: nothing is denied before that. `speculor enforce` runs the
+same engine in the foreground. As a service, its programs are held by
+systemd across a crash, restart or upgrade, with no gap; stopping the service
+detaches everything. Run by hand, exiting detaches everything.
 
 | Component | State |
 |---|---|

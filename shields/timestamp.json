@@ -1,0 +1,10 @@
+{
+  "payloadType": "application/vnd.speculor.timestamp+json",
+  "payload": "ewogICJzcGVjIjogMSwKICAidmVyc2lvbiI6IDMsCiAgImV4cGlyZXMiOiAiMjAyNi0xMi0zMFQxODozMjo0MVoiLAogICJmZWVkX3ZlcnNpb24iOiAzLAogICJmZWVkX3NoYTI1NiI6ICIzYmRlOWIzYmU2YWJhMzliMjAzYmVlMmE4MmYzMTc5ZWE3NTNkYzkzNjZmZmM3ZWYzMTc3ODY4Yzg1MzY3ZjlkIgp9",
+  "signatures": [
+    {
+      "keyid": "631acbd3e4a96fa460dd64357b8eb5c9e0b053327e0911a9880a7274f69d7f4e",
+      "sig": "7tEfBhDbzA/zz7BBxH6qCGS2MC+ONyLY29L8wRrfgpjq2/mrKshERq4bxcn/+YhSJm47oF/kJzu5PprqB42xDA=="
+    }
+  ]
+}

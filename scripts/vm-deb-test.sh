@@ -111,6 +111,14 @@ sudo speculor status > s1.txt 2>&1; sed 's/^/  | /' s1.txt | head -30
 check "it only learns (no policy)" grep -q 'learning only' s1.txt
 check "health ok" grep -q 'health: ok' s1.txt
 check "posture runs" sudo speculor posture
+check "the shield update timer is on" systemctl is-enabled speculor-shield-update.timer
+check "speculor fetch shows the host at a glance" bash -c "/usr/sbin/speculor fetch < /dev/null | grep -q 'speculor@'"
+check "outside a terminal, --version is the plain line scripts read" test "$(/usr/sbin/speculor --version < /dev/null)" = "speculor 0.0.1"
+# script reads stdin, which carries this very script: give it /dev/null.
+script -qc "/usr/sbin/speculor --version" /dev/null > ver.txt 2>&1 < /dev/null
+check "in a terminal, --version shows the mark and what speculor is" grep -q 'cuts the kernel attack surface' ver.txt
+script -qc "sudo speculor status" /dev/null > st-tty.txt 2>&1 < /dev/null
+check "in a terminal, status shows the mark beside the version" grep -q 'speculor.*0.0.1' st-tty.txt
 
 echo "== how modprobe loads a module here"
 sudo apt-get install -y -q strace > /dev/null 2>&1
@@ -206,6 +214,7 @@ if [[ "${HAS_ANCHOR:-0}" == 1 ]]; then
   check "the daemon uses the production anchor" grep -q 'trust anchor /usr/share/speculor/root.json' s2.txt
   sha256sum /usr/share/speculor/root.json | sed 's/^/  | /'
   check "a bundle from another root is refused" bash -c "! sudo speculor shield import bundle"
+  check "shield update refuses it too, from a mirror" bash -c "! sudo speculor shield update --url file://$HOME/bundle"
 else
   echo "== shields (development root)"
   sudo install -D -m 0644 root.1.json /usr/share/speculor/root.json
@@ -215,6 +224,7 @@ else
   sudo speculor status > s2.txt; sed -n '/^shields:/,/^health/p' s2.txt | sed 's/^/  | /'
   sudo speculor shield check bundle/shields/lab-flaw | tail -3 | sed 's/^/  | /'
   check "the class shield is in audit, for every kernel" grep -q 'lab-class  *audit' s2.txt
+  check "shield update from a mirror: up to date" bash -c "sudo speculor shield update --url file://$HOME/bundle | grep -q 'up to date'"
 fi
 
 echo "== speculor report"
@@ -267,6 +277,7 @@ sudo speculor status | grep -E 'learn|boot|session' | head -3 | sed 's/^/  | /'
 echo "== removal and purge"
 sudo apt-get remove -y -q speculor > rm.log 2>&1
 check "removed: the service is gone" bash -c "! systemctl is-active -q speculor"
+check "removed: the shield update timer is off" bash -c "! systemctl is-enabled -q speculor-shield-update.timer"
 check "removed: systemd holds none of its programs" test "$(systemctl show -p NFileDescriptorStore --value speculor 2>/dev/null || echo 0)" = 0
 expect_alg ok "removed: AF_ALG works again (everything detached)"
 if [[ "$(alg)" != ok ]]; then

@@ -1,0 +1,14 @@
+# Fetches the published shields and imports them when they changed (the
+# speculor service then applies them). Run daily by speculor-shield-update.timer.
+# The bundle is verified against the root of trust; on any failure nothing
+# changes. Another source: SPECULOR_SHIELDS_URL in /etc/speculor/speculor.env.
+[Unit]
+Description=Speculor: fetch the published shields
+After=network-online.target speculor.service
+Wants=network-online.target
+ConditionPathExists=/usr/share/speculor/root.json
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/speculor/speculor.env
+ExecStart=/usr/sbin/speculor shield update

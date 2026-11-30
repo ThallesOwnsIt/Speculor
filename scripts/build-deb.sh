@@ -52,7 +52,7 @@ for lib in $needed; do
   esac
 done
 glibc=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -Vu | tail -1)
-depends="libc6 (>= $glibc)"
+depends="libc6 (>= $glibc), curl"
 grep -qx 'libgcc_s.so.1' <<<"$needed" && depends="$depends, libgcc-s1"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-$revision"
@@ -67,6 +67,8 @@ strip --strip-unneeded "$tree/usr/sbin/speculor"
 install -d "$tree/usr/lib/systemd/system"
 sed 's|^ExecStart=/usr/local/sbin/speculor |ExecStart=/usr/sbin/speculor |' packaging/systemd/speculor.service \
   > "$tree/usr/lib/systemd/system/speculor.service"
+install -m 0644 packaging/systemd/speculor-shield-update.service packaging/systemd/speculor-shield-update.timer \
+  "$tree/usr/lib/systemd/system/"
 grep -q '^ExecStart=/usr/sbin/speculor daemon' "$tree/usr/lib/systemd/system/speculor.service" \
   || { echo "could not point the unit at /usr/sbin/speculor"; exit 1; }
 install -D -m 0644 packaging/speculor.env "$tree/etc/speculor/speculor.env"

@@ -15,5 +15,6 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
   done
   [ "${n:-0}" = 0 ] || echo "speculor: systemd still holds $n of its programs; they go when systemd releases them" >&2
   systemctl disable speculor.service || true
+  systemctl disable --now speculor-shield-update.timer 2>/dev/null || true
 fi
 exit 0

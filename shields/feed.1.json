@@ -1,0 +1,10 @@
+{
+  "payloadType": "application/vnd.speculor.feed+json",
+  "payload": "ewogICJzcGVjIjogMSwKICAidmVyc2lvbiI6IDEsCiAgImV4cGlyZXMiOiAiMjAyNy0wMi0yOFQxNDowNDo1NloiLAogICJwcmV2IjogbnVsbCwKICAic2hpZWxkcyI6IFsKICAgIHsKICAgICAgIm5hbWUiOiAiU1BFQy0yMDI2LTAwMDEiLAogICAgICAic2hhMjU2IjogImIyMjc5NmVjMDMxNDg4NjU0MWM0MWQxMzBmODg4NDEzYjVkMDA0NzVmNWRmNTIyYTM4YjhlOTJkNTA3Mzc2NWMiLAogICAgICAibGVuZ3RoIjogMjU3NzQsCiAgICAgICJzdGF0dXMiOiAiYWN0aXZlIgogICAgfQogIF0KfQ==",
+  "signatures": [
+    {
+      "keyid": "37361f0bf9d106c55a4ca78d2914bda614b11f8249f1f49da64a1ddea13d175e",
+      "sig": "YdGUWf336aoLL6o2C/3OUJe87VU801M3KhVNQQBJzGomlvVhgaPeqHKIY0i81nohqnYAdHLad65ntCsu4YQNDQ=="
+    }
+  ]
+}

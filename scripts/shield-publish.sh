@@ -10,12 +10,13 @@
 #
 # Options: --keys DIR (default ~/.speculor-publish), --bundle DIR (default
 # KEYS/bundle), --timestamp-days N (default 30: bundles go to hosts by hand
-# in the MVP), --feed-days N (default 90).
+# in the MVP), --feed-days N (default 90), --repo DIR (default: the
+# repository's shields/, where hosts fetch it from).
 # Each run asks for the PUBLICATION passphrase once per signature.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo="$(pwd)"
-keys="$HOME/.speculor-publish" bundle="" ts_days=30 feed_days=90
+keys="$HOME/.speculor-publish" bundle="" ts_days=30 feed_days=90 repo_out="$repo/shields"
 cmd="${1:-}"; shift || true
 shields="" withdraw=()
 if [[ "$cmd" == feed ]]; then shields="${1:-}"; shift || true; fi
@@ -26,6 +27,7 @@ while [[ $# -gt 0 ]]; do
     --timestamp-days) ts_days=$2; shift 2 ;;
     --feed-days) feed_days=$2; shift 2 ;;
     --withdraw) withdraw+=(--withdraw "$2"); shift 2 ;;
+    --repo) repo_out=$2; shift 2 ;;
     *) echo "unknown argument $1"; exit 2 ;;
   esac
 done
@@ -66,6 +68,11 @@ echo "== timestamp $ts_v for feed $feed_v, valid $ts_days days (timestamp key: P
   --external-pub "$keys/timestamp.key.pub" --external-cmd "$(signer timestamp)"
 echo "== checking the bundle as a host would"
 "$sign" verify --anchor "$keys/root.1.json" --bundle "$bundle"
+# Hosts fetch it from the repository (speculor shield update): copy it
+# there, exactly, so it goes out with the next push.
+mkdir -p "$repo_out"
+rsync -a --delete "$bundle/" "$repo_out/"
 echo
 echo "Bundle ready: $bundle"
-echo "On each host: sudo speculor shield import <copy of the bundle>"
+echo "Copied to $repo_out: commit and push it, and every host fetches it within a day"
+echo "(or at once: sudo speculor shield update). By hand: sudo speculor shield import <copy>"
