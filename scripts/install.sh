@@ -33,7 +33,12 @@ fi
 
 as_root install -D -m0755 target/release/speculor "$BIN"
 as_root install -D -m0644 packaging/systemd/speculor.service "$UNITS/speculor.service"
-as_root install -D -m0644 packaging/systemd/speculor-learn.service "$UNITS/speculor-learn.service"
+# Learning moved into speculor.service (D23); it keeps the same state file.
+if [[ -e "$UNITS/speculor-learn.service" ]]; then
+  as_root systemctl disable --now speculor-learn.service 2>/dev/null || true
+  as_root rm -f "$UNITS/speculor-learn.service"
+  echo "Removed speculor-learn.service: speculor.service learns now, continuing from $STATE."
+fi
 as_root install -d -m0755 "$CONF"
 as_root test -e "$CONF/speculor.env" || as_root install -m0644 packaging/speculor.env "$CONF/speculor.env"
 as_root install -d -m0700 "$STATE"
@@ -42,20 +47,24 @@ echo "Installed $("$BIN" --version)."
 cat <<STEPS
 
 Next steps:
-  1. Learn (audit only; survives reboots; let it see a reboot and an upgrade):
-       sudo systemctl enable --now speculor-learn
-       journalctl -u speculor-learn -f
+  1. Start it. Without a policy it only learns (audits; denies nothing); it
+     starts early at every boot and keeps learning while it enforces later:
+       sudo systemctl enable --now speculor
+       sudo speculor status
        sudo less $STATE/learned.toml          # candidates, rewritten every minute
-  2. Review the candidates, then make them the policy:
+     Let it see a reboot and an upgrade before step 2.
+  2. Review the candidates, make them the policy and reload; it rehearses
+     first (--observe in $CONF/speculor.env):
        sudo cp $STATE/learned.toml $CONF/policy.toml
        sudo speculor policy check $CONF/policy.toml
-  3. Rehearse (the service starts in --observe, see $CONF/speculor.env):
-       sudo systemctl enable --now speculor
+       sudo systemctl reload speculor
        journalctl -u speculor -f              # AUDIT lines: what would be denied
-  4. Enforce: empty SPECULOR_ARGS in $CONF/speculor.env, then
+       journalctl -u speculor SPECULOR_VERDICT=AUDIT
+  3. Enforce: empty SPECULOR_ARGS in $CONF/speculor.env, then
        sudo systemctl restart speculor
-Controls: sudo systemctl reload speculor (after editing the policy);
-          sudo systemctl kill -s USR1 speculor (stop cutting user namespace
-          creation at once; operations inside stay cut), -s USR2 (cut again);
-          sudo systemctl stop speculor (detaches everything).
+Controls: sudo speculor status; sudo systemctl reload speculor (after editing
+          the policy); sudo speculor ctl relax (stop cutting user namespace
+          creation at once; operations inside stay cut), ctl restore (cut it
+          again), ctl snapshot (write what was learned now), ctl canary (prove
+          every hook now); sudo systemctl stop speculor (detaches everything).
 STEPS

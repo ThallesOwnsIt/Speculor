@@ -1,4 +1,12 @@
-//! `speculor enforce`: applies a policy in the foreground.
+//! `speculor enforce` and `speculor daemon`: apply a policy.
+//!
+//! The daemon (D23, D24) is the same loop with more around it: it learns in
+//! the background (what the policy does not cut is audited and recorded,
+//! denials never become candidates), answers `speculor status` and
+//! `speculor ctl` on its control socket, writes structured entries to the
+//! journal, and re-runs every hook's canary periodically; a hook that stops
+//! proving itself makes it exit so systemd restarts it (the programs systemd
+//! holds stay attached meanwhile). Without a policy file it only learns.
 //!
 //! It loads the guard at the best working tier per hook, proves each hook
 //! with its canary self-test, applies the policy's `[cut]`, allow rules
@@ -18,8 +26,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+
+use serde::Serialize;
 
 use speculor_bpf::allowlist::Resolver;
 use speculor_bpf::guard::{
@@ -30,7 +40,9 @@ use speculor_bpf::guard::{
 use speculor_bpf::ksyms::Ksyms;
 use speculor_bpf::watch::Watcher;
 
-use crate::learn::{self, HANDOFF_FUNCTIONS, Operation, names, stop};
+use crate::control::{self, Listener};
+use crate::journal::{self, Log, Priority};
+use crate::learn::{self, HANDOFF_FUNCTIONS, LearnSession, Operation, names, stop};
 use crate::policy::{self, Cut, KernelApproval, UsernsOp};
 
 /// How often rules are re-resolved without a directory change, so that
@@ -49,11 +61,36 @@ const REPEATS_EVERY: Duration = Duration::from_secs(10);
 /// Hints are printed once per program and kind of denial, up to this many.
 const MAX_HINTS: usize = 32;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Report what would be denied, deny nothing.
     pub observe: bool,
     pub duration: Option<Duration>,
+    /// Learn in the background while enforcing (the daemon, D23).
+    pub learn: Option<LearnOpts>,
+    /// Answer `speculor status` and `speculor ctl` on this socket.
+    pub control: Option<PathBuf>,
+    /// Re-run every hook's canary this often (D24).
+    pub canary_every: Option<Duration>,
+    pub log: journal::Format,
+    /// A missing policy file, or one without `[cut]`, means learning only
+    /// (the daemon) instead of an error.
+    pub policy_optional: bool,
+}
+
+/// Where background learning writes.
+#[derive(Debug, Clone)]
+pub struct LearnOpts {
+    /// Candidate rules (TOML).
+    pub out: PathBuf,
+    /// The learning carried across restarts and reboots.
+    pub state: Option<PathBuf>,
+}
+
+impl Options {
+    fn learning(&self) -> bool {
+        self.learn.is_some()
+    }
 }
 
 /// Counts for the closing summary.
@@ -67,6 +104,9 @@ pub struct Summary {
     /// systemd holds the programs (fd store): they stay attached after this
     /// process exits, until systemd starts the service again or stops it.
     pub held_by_systemd: bool,
+    /// The periodic canary found a hook that stopped working, and systemd
+    /// holds the programs: exit so it restarts the service (D24).
+    pub canary_failed: Option<String>,
 }
 
 /// Hooks a cut needs, with what it is for.
@@ -118,6 +158,9 @@ struct Active {
     kernel: Vec<KernelApproval>,
     resolver: Resolver,
     rules: Vec<AllowRule>,
+    /// The policy file exists.
+    present: bool,
+    loaded: SystemTime,
 }
 
 pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Summary, String> {
@@ -127,29 +170,50 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     if !learn::is_root() {
         return Err("enforcing needs root: it loads BPF programs".into());
     }
+    let earlier = match opts.learn.as_ref().and_then(|l| l.state.as_deref()) {
+        Some(p) => learn::state::load(p)?,
+        None => None,
+    };
     let Pending {
         cut,
         kernel,
         mut resolver,
-    } = prepare(policy_path)?;
+        present,
+    } = prepare(policy_path, opts.policy_optional)?;
+    let mut log = Log::new(out, opts.log);
     let ksyms = Ksyms::load().unwrap_or_default();
     let watcher = Watcher::new().map_err(|e| format!("cannot watch directories: {e}"))?;
 
     let selection = select_tiers(&Hook::ALL);
     let mut g = Guard::load(&selection.chosen).map_err(|e| format!("cannot load guard: {e}"))?;
     let mut working = Vec::new();
+    let mut degraded = Vec::new();
+    let mut canary = Vec::new();
     for (hook, tier) in g.plan() {
-        match g.self_test(hook, CANARY_TIMEOUT) {
-            SelfTest::Fired => working.push(hook),
-            other => {
-                let _ = writeln!(
-                    out,
-                    "warning: {} at {} failed its self-test: {other:?}",
-                    hook.name(),
-                    tier.label()
-                );
-            }
+        let result = g.self_test(hook, CANARY_TIMEOUT);
+        let ok = result == SelfTest::Fired;
+        if ok {
+            working.push(hook);
+        } else {
+            let msg = format!(
+                "warning: {} at {} failed its self-test: {result:?}",
+                hook.name(),
+                tier.label()
+            );
+            log.warning(&msg);
+            degraded.push(msg.trim_start_matches("warning: ").to_string());
         }
+        canary.push(CanaryRecord {
+            hook,
+            tier,
+            working: ok,
+            last: Some(SystemTime::now()),
+            result: if ok {
+                "ok".into()
+            } else {
+                format!("{result:?}")
+            },
+        });
     }
     let _ = g.poll_events(Duration::ZERO);
 
@@ -159,189 +223,809 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
         Action::Deny
     };
     let res = resolver.resolve();
-    warn_unenforceable(&cut, &working, out);
-    apply(&g, &cut, &kernel, &res.rules, &ksyms, act, out)?;
-    warn_problems(&res.problems, out);
+    warn_unenforceable(&cut, &working, &mut log);
+    apply(
+        &g,
+        &cut,
+        &kernel,
+        &res.rules,
+        &ksyms,
+        act,
+        opts.learning(),
+        &mut log,
+    )?;
+    warn_problems(&res.problems, &mut log);
     for dir in resolver.watch_dirs() {
         let _ = watcher.watch(&dir);
     }
-    let mut active = Active {
+    let active = Active {
         cut,
         kernel,
         rules: res.rules,
         resolver,
+        present,
+        loaded: SystemTime::now(),
     };
     g.set_aggregation(true)
         .map_err(|e| format!("cannot enable aggregation: {e}"))?;
     stop::install_control().map_err(|e| format!("cannot install signal handlers: {e}"))?;
-    let plan: Vec<String> = g
-        .plan()
-        .iter()
-        .map(|(h, t)| format!("{} {}", h.name(), t.label()))
-        .collect();
-    let _ = writeln!(
-        out,
-        "speculor: {} {} ({} allow rules; {}); Ctrl-C detaches everything",
-        if opts.observe {
+    let control = match &opts.control {
+        Some(p) => match Listener::bind(p) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let msg = format!(
+                    "warning: no control socket at {}: {e}; `speculor status` and `speculor ctl` \
+                     will not reach this process (signals still work)",
+                    p.display()
+                );
+                log.warning(&msg);
+                degraded.push(msg.trim_start_matches("warning: ").to_string());
+                None
+            }
+        },
+        None => None,
+    };
+    let learning = opts.learn.as_ref().map(|l| {
+        let unverified = canary
+            .iter()
+            .filter(|c: &&CanaryRecord| !c.working)
+            .map(|c| (c.hook, c.result.clone()))
+            .collect();
+        LearnSession::begin(&l.out, l.state.as_deref(), earlier, g.plan(), unverified)
+    });
+    let ctl = Control::for_this_process();
+    let mut agent = Agent {
+        g,
+        policy_path: policy_path.to_path_buf(),
+        act,
+        active,
+        working,
+        ksyms,
+        users: names::users(),
+        watcher,
+        ctl,
+        log,
+        summary: Summary {
+            resolutions: 1,
+            ..Summary::default()
+        },
+        hinted: HashSet::new(),
+        first: HashMap::new(),
+        quiet: HashSet::new(),
+        relaxed: false,
+        learning,
+        control,
+        canary,
+        next_canary: opts.canary_every.map(|d| Instant::now() + d),
+        degraded,
+        started: SystemTime::now(),
+        me: std::process::id(),
+        next_refresh: Instant::now() + REFRESH_EVERY,
+        retry_until: None,
+        opts,
+    };
+    agent.announce();
+    let status = agent.mode().to_string();
+    agent.summary.held_by_systemd = handover(&agent.g, inherited, &status, &mut agent.log);
+    agent.run_loop()?;
+    Ok(agent.finish())
+}
+
+/// The last canary result of one attached hook.
+#[derive(Debug, Clone)]
+struct CanaryRecord {
+    hook: Hook,
+    tier: speculor_bpf::guard::Tier,
+    /// Proved itself at start; only these are tested again.
+    working: bool,
+    last: Option<SystemTime>,
+    result: String,
+}
+
+/// Fails the periodic canary of `hook` on purpose: debug builds only, for
+/// the lab (`SPECULOR_TEST_CANARY_FAIL=<hook name>`); release builds never.
+fn sabotaged(hook: Hook) -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("SPECULOR_TEST_CANARY_FAIL").is_ok_and(|v| v == hook.name())
+}
+
+/// A decision as reported: its line and its journal fields.
+type Reported = (String, Vec<(&'static str, String)>);
+
+/// The running agent: the guard, the policy in force and everything around
+/// it.
+struct Agent<'a> {
+    g: Guard,
+    policy_path: PathBuf,
+    opts: Options,
+    act: Action,
+    active: Active,
+    working: Vec<Hook>,
+    ksyms: Ksyms,
+    users: HashMap<u32, String>,
+    watcher: Watcher,
+    ctl: Control,
+    log: Log<'a>,
+    summary: Summary,
+    hinted: HashSet<String>,
+    /// The first report of each kind of decision, for its repeats: its line
+    /// and its fields.
+    first: HashMap<AggKey, Reported>,
+    /// Kinds of decisions not reported: this process's own (the canary) and
+    /// what only learning audits.
+    quiet: HashSet<AggKey>,
+    /// SIGUSR1 (or `speculor ctl relax`) stopped cutting user namespace
+    /// creation.
+    relaxed: bool,
+    learning: Option<LearnSession>,
+    control: Option<Listener>,
+    canary: Vec<CanaryRecord>,
+    next_canary: Option<Instant>,
+    degraded: Vec<String>,
+    started: SystemTime,
+    me: u32,
+    next_refresh: Instant,
+    retry_until: Option<Instant>,
+}
+
+impl Agent<'_> {
+    /// "learning only", "observing" or "enforcing".
+    fn mode(&self) -> &'static str {
+        if self.active.cut.is_empty() && self.learning.is_some() {
+            "learning only"
+        } else if self.opts.observe {
             "observing"
         } else {
             "enforcing"
-        },
-        policy_path.display(),
-        active.rules.len(),
-        plan.join(", ")
-    );
-    let ctl = Control::for_this_process();
-    let _ = writeln!(out, "{}", controls(&active.cut, &ctl));
-    let held_by_systemd = handover(&g, inherited, opts.observe, out);
-    let _ = out.flush();
+        }
+    }
 
-    let users = names::users();
-    let mut summary = Summary {
-        resolutions: 1,
-        held_by_systemd,
-        ..Summary::default()
-    };
-    let mut hinted: HashSet<String> = HashSet::new();
-    // The first report of each kind of decision, for its repeats.
-    let mut first: HashMap<AggKey, String> = HashMap::new();
-    let mut next_repeats = Instant::now() + REPEATS_EVERY;
-    // SIGUSR1 stopped cutting user namespace creation.
-    let mut relaxed = false;
-    let deadline = opts.duration.map(|d| Instant::now() + d);
-    let mut next_refresh = Instant::now() + REFRESH_EVERY;
-    let mut retry_until: Option<Instant> = None;
-    while !stop::requested() && deadline.is_none_or(|d| Instant::now() < d) {
-        match g.poll_events(Duration::from_millis(100)) {
-            Ok(events) => {
-                for e in events.iter().filter(|e| e.kind == EventKind::Decision) {
-                    if e.denied {
-                        summary.denied += 1;
-                    } else if e.allowed {
-                        summary.allowed_by_rule += 1;
-                    } else {
-                        summary.audited += 1;
-                    }
-                    let line = describe(e, &ksyms, &users);
-                    let _ = writeln!(out, "{line}");
-                    if let Some(k) = e.agg_key() {
-                        first.insert(k, line);
-                    }
-                    if let Some((key, text)) = hint(e, &ctl)
-                        && hinted.len() < MAX_HINTS
-                        && hinted.insert(key)
-                    {
-                        let _ = writeln!(out, "{text}");
-                    }
-                }
-                let _ = out.flush();
-            }
-            Err(_) if stop::requested() => break,
-            Err(e) => return Err(format!("reading events: {e}")),
+    fn announce(&mut self) {
+        let plan: Vec<String> = self
+            .g
+            .plan()
+            .iter()
+            .map(|(h, t)| format!("{} {}", h.name(), t.label()))
+            .collect();
+        let line = if !self.active.present {
+            format!(
+                "speculor: learning only: no policy at {} yet ({}). Review what is learned, write \
+                 the policy and reload: {}",
+                self.policy_path.display(),
+                plan.join(", "),
+                self.ctl.reload
+            )
+        } else {
+            format!(
+                "speculor: {} {} ({} allow rules; {}); Ctrl-C detaches everything",
+                self.mode(),
+                self.policy_path.display(),
+                self.active.rules.len(),
+                plan.join(", ")
+            )
+        };
+        self.log.notice(&line);
+        if let Some(l) = &self.learning {
+            let line = format!(
+                "speculor: learning in the background: candidates in {}{}",
+                l.out().display(),
+                l.state()
+                    .map(|s| format!(", carried across restarts in {}", s.display()))
+                    .unwrap_or_default()
+            );
+            self.log.info(&line);
         }
-        if Instant::now() >= next_repeats {
-            report_repeats(&g, &first, REPEATS_EVERY, &mut summary, out);
-            next_repeats = Instant::now() + REPEATS_EVERY;
+        if let Some(c) = &self.control {
+            let line = format!(
+                "speculor: control socket {}: `speculor status`, `speculor ctl reload|relax|restore|snapshot|canary`",
+                c.path().display()
+            );
+            self.log.info(&line);
         }
-        if stop::take_reload() {
-            reload(policy_path, &g, &mut active, &working, &ksyms, act, out);
-            relaxed = false;
-            for dir in active.resolver.watch_dirs() {
-                let _ = watcher.watch(&dir);
-            }
-            summary.resolutions += 1;
-            next_refresh = Instant::now() + REFRESH_EVERY;
+        if let Some(every) = self.opts.canary_every {
+            let line = format!(
+                "speculor: every hook proves itself again every {}",
+                names::span(every)
+            );
+            self.log.info(&line);
         }
-        if stop::take_relax() {
-            let now = names::utc(SystemTime::now());
-            if !active.cut.userns {
-                let _ = writeln!(
-                    out,
-                    "{now} speculor: SIGUSR1: this policy does not cut user namespace creation; \
-                     nothing to relax"
-                );
-            } else if relaxed {
-                let _ = writeln!(out, "{now} speculor: SIGUSR1: already relaxed");
-            } else {
-                match g.set_userns(Action::None) {
-                    Ok(()) => {
-                        relaxed = true;
-                        let _ = writeln!(
-                            out,
-                            "{now} speculor: SIGUSR1: creating user namespaces is no longer cut. \
-                             {} SIGUSR2 cuts creation again.",
-                            inside_note(&active.cut)
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(out, "{now} speculor: SIGUSR1 failed: {e}");
-                    }
-                }
+        let text = controls(&self.active.cut, &self.ctl);
+        self.log.info(&text);
+    }
+
+    fn run_loop(&mut self) -> Result<(), String> {
+        let deadline = self.opts.duration.map(|d| Instant::now() + d);
+        let mut next_repeats = Instant::now() + REPEATS_EVERY;
+        while !stop::requested() && deadline.is_none_or(|d| Instant::now() < d) {
+            match self.g.poll_events(Duration::from_millis(100)) {
+                Ok(events) => self.on_events(&events),
+                Err(_) if stop::requested() => break,
+                Err(e) => return Err(format!("reading events: {e}")),
             }
-        }
-        if stop::take_restore() {
-            let now = names::utc(SystemTime::now());
-            if !relaxed {
-                let _ = writeln!(out, "{now} speculor: SIGUSR2: nothing to restore");
-            } else {
-                match g.set_userns(act) {
-                    Ok(()) => {
-                        relaxed = false;
-                        let _ = writeln!(
-                            out,
-                            "{now} speculor: SIGUSR2: creating user namespaces is cut again"
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(out, "{now} speculor: SIGUSR2 failed: {e}");
-                    }
-                }
+            if Instant::now() >= next_repeats {
+                self.repeats();
+                next_repeats = Instant::now() + REPEATS_EVERY;
             }
-        }
-        let _ = out.flush();
-        let changed = watcher.wait(Duration::ZERO).unwrap_or(false);
-        if changed {
-            retry_until = Some(Instant::now() + RETRY_FOR);
-        }
-        if changed || Instant::now() >= next_refresh {
-            let res = active.resolver.resolve();
-            let unresolved = !res.problems.is_empty();
-            summary.resolutions += 1;
-            if res.rules != active.rules {
-                g.set_allow_rules(&res.rules)
-                    .map_err(|e| format!("cannot set allow rules: {e}"))?;
-                let _ = writeln!(
-                    out,
-                    "{} rules re-resolved: {} allow rules ({} old keys kept while still running)",
-                    names::utc(SystemTime::now()),
-                    res.rules.len(),
-                    res.retained.len()
-                );
-                warn_problems(&res.problems, out);
-                active.rules = res.rules;
+            if stop::take_reload() {
+                self.reload("SIGHUP");
             }
-            for dir in active.resolver.watch_dirs() {
-                let _ = watcher.watch(&dir);
+            if stop::take_relax() {
+                self.relax("SIGUSR1");
             }
-            next_refresh = match retry_until {
-                Some(t) if unresolved && Instant::now() < t => Instant::now() + RETRY_EVERY,
-                _ => Instant::now() + REFRESH_EVERY,
+            if stop::take_restore() {
+                self.restore("SIGUSR2");
+            }
+            let canary_now = self.serve_control();
+            self.refresh()?;
+            if let Some(l) = &mut self.learning
+                && l.due()
+                && let Err(e) = l.snapshot(self.g.dropped().unwrap_or(0))
+            {
+                self.log
+                    .warning(&format!("warning: cannot write what was learned: {e}"));
+            }
+            let failed = match canary_now {
+                Some(r) => r.err(),
+                None => self.canary_tick(),
             };
+            if let Some(why) = failed
+                && self.canary_failed(why)
+            {
+                break;
+            }
         }
+        Ok(())
     }
-    if let Ok(events) = g.poll_events(Duration::from_millis(100)) {
+
+    fn finish(mut self) -> Summary {
+        if let Ok(events) = self.g.poll_events(Duration::from_millis(100)) {
+            self.on_events(&events);
+        }
+        self.repeats();
+        self.summary.dropped = self.g.dropped().unwrap_or(0);
+        if let Some(l) = self.learning.take()
+            && let Err(e) = l.finish(self.summary.dropped)
+        {
+            self.log
+                .warning(&format!("warning: cannot write what was learned: {e}"));
+        }
+        drop(self.control.take());
+        self.summary
+    }
+
+    fn on_events(&mut self, events: &[GuardEvent]) {
         for e in events.iter().filter(|e| e.kind == EventKind::Decision) {
-            let line = describe(e, &ksyms, &users);
-            let _ = writeln!(out, "{line}");
+            // This process's own operations: the periodic canary.
+            if e.tgid == self.me {
+                if let Some(k) = e.agg_key() {
+                    self.quiet.insert(k);
+                }
+                continue;
+            }
+            if !e.denied
+                && let Some(l) = &mut self.learning
+            {
+                l.record(e);
+            }
+            // While learning, what the policy does not cut is audited only to
+            // be seen: not a decision to report.
+            if self.learning.is_some() && !cut_covers(&self.active.cut, self.relaxed, e) {
+                if let Some(k) = e.agg_key() {
+                    self.quiet.insert(k);
+                }
+                continue;
+            }
+            if e.denied {
+                self.summary.denied += 1;
+            } else if e.allowed {
+                self.summary.allowed_by_rule += 1;
+            } else {
+                self.summary.audited += 1;
+            }
+            let d = decision(e, &self.ksyms, &self.users);
+            let line = d.line();
+            let fields = d.fields(e);
+            let priority = if e.denied {
+                Priority::Warning
+            } else {
+                Priority::Info
+            };
+            self.log.entry(priority, &line, &fields);
             if let Some(k) = e.agg_key() {
-                first.insert(k, line);
+                self.first.insert(k, (line, fields));
+            }
+            if let Some((key, text)) = hint(e, &self.ctl)
+                && self.hinted.len() < MAX_HINTS
+                && self.hinted.insert(key)
+            {
+                self.log.entry(
+                    Priority::Notice,
+                    &text,
+                    &[("SPECULOR_EVENT", "hint".into())],
+                );
             }
         }
     }
-    report_repeats(&g, &first, REPEATS_EVERY, &mut summary, out);
-    summary.dropped = g.dropped().unwrap_or(0);
-    drop(g);
-    Ok(summary)
+
+    /// Reports the decisions the kernel counted instead of reporting since
+    /// the last call, one line per kind, and adds them to the summary and to
+    /// what is learned.
+    fn repeats(&mut self) {
+        let Ok(repeats) = self.g.drain_aggregates() else {
+            return;
+        };
+        if let Some(l) = &mut self.learning {
+            l.add_repeats(&repeats);
+        }
+        let now = names::utc(SystemTime::now());
+        for (key, n) in repeats {
+            if self.quiet.contains(&key) {
+                continue;
+            }
+            match self.first.get(&key) {
+                Some((line, fields)) => {
+                    let text = repeat_line(&now, n, REPEATS_EVERY, line);
+                    let mut f = fields.clone();
+                    f.retain(|(k, _)| *k != "SPECULOR_EVENT");
+                    f.push(("SPECULOR_EVENT", "repeats".into()));
+                    f.push(("SPECULOR_COUNT", n.to_string()));
+                    self.log.entry(Priority::Info, &text, &f);
+                    // The first line's verdict says how to count the repeats.
+                    match line.split_whitespace().nth(1).unwrap_or("") {
+                        "DENY" => self.summary.denied += n,
+                        "ALLOW" => self.summary.allowed_by_rule += n,
+                        _ => self.summary.audited += n,
+                    }
+                }
+                None => self.log.info(&format!(
+                    "{now} {n} more decisions whose first report was lost (ring buffer full)"
+                )),
+            }
+        }
+    }
+
+    /// Reads the policy again and applies it. A file that does not parse, or
+    /// a write that fails, leaves the current policy in force. Returns
+    /// whether it took and what was said.
+    fn reload(&mut self, via: &str) -> (bool, String) {
+        let now = names::utc(SystemTime::now());
+        let learning = self.opts.learning();
+        let Pending {
+            cut,
+            kernel,
+            mut resolver,
+            present,
+        } = match prepare(&self.policy_path, self.opts.policy_optional) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!(
+                    "{now} speculor: reload refused, the current policy stays in force. {}",
+                    indent_rest(&e)
+                );
+                self.log.warning(&msg);
+                return (false, msg);
+            }
+        };
+        let res = resolver.resolve();
+        if let Err(e) = apply(
+            &self.g,
+            &cut,
+            &kernel,
+            &res.rules,
+            &self.ksyms,
+            self.act,
+            learning,
+            &mut self.log,
+        ) {
+            let msg = format!(
+                "{now} speculor: reload failed, restoring the current policy. {}",
+                indent_rest(&e)
+            );
+            self.log.warning(&msg);
+            if let Err(e) = apply(
+                &self.g,
+                &self.active.cut,
+                &self.active.kernel,
+                &self.active.rules,
+                &self.ksyms,
+                self.act,
+                learning,
+                &mut self.log,
+            ) {
+                self.log
+                    .warning(&format!("{now} speculor: restoring failed too: {e}"));
+            }
+            return (false, msg);
+        }
+        warn_unenforceable(&cut, &self.working, &mut self.log);
+        warn_problems(&res.problems, &mut self.log);
+        let msg = if present {
+            format!(
+                "{now} speculor: policy reloaded: {} allow rules",
+                res.rules.len()
+            )
+        } else {
+            format!(
+                "{now} speculor: policy reloaded: no policy at {}: learning only",
+                self.policy_path.display()
+            )
+        };
+        self.log.entry(
+            Priority::Notice,
+            &msg,
+            &[
+                ("SPECULOR_EVENT", "reload".into()),
+                ("SPECULOR_VIA", via.into()),
+            ],
+        );
+        let text = controls(&cut, &self.ctl);
+        self.log.info(&text);
+        self.active = Active {
+            cut,
+            kernel,
+            rules: res.rules,
+            resolver,
+            present,
+            loaded: SystemTime::now(),
+        };
+        self.relaxed = false;
+        for dir in self.active.resolver.watch_dirs() {
+            let _ = self.watcher.watch(&dir);
+        }
+        self.summary.resolutions += 1;
+        self.next_refresh = Instant::now() + REFRESH_EVERY;
+        (true, msg)
+    }
+
+    /// Stops cutting user namespace creation at once; operations inside them
+    /// stay cut. While learning, creation stays audited.
+    fn relax(&mut self, via: &str) -> (bool, String) {
+        let now = names::utc(SystemTime::now());
+        let (ok, msg) = if !self.active.cut.userns {
+            (
+                false,
+                format!(
+                    "{now} speculor: {via}: this policy does not cut user namespace creation; \
+                     nothing to relax"
+                ),
+            )
+        } else if self.relaxed {
+            (false, format!("{now} speculor: {via}: already relaxed"))
+        } else {
+            let open = if self.opts.learning() {
+                Action::Audit
+            } else {
+                Action::None
+            };
+            match self.g.set_userns(open) {
+                Ok(()) => {
+                    self.relaxed = true;
+                    (
+                        true,
+                        format!(
+                            "{now} speculor: {via}: creating user namespaces is no longer cut. \
+                             {} SIGUSR2 cuts creation again.",
+                            inside_note(&self.active.cut)
+                        ),
+                    )
+                }
+                Err(e) => (false, format!("{now} speculor: {via} failed: {e}")),
+            }
+        };
+        self.log.entry(
+            Priority::Notice,
+            &msg,
+            &[
+                ("SPECULOR_EVENT", "relax".into()),
+                ("SPECULOR_VIA", via.into()),
+            ],
+        );
+        (ok, msg)
+    }
+
+    fn restore(&mut self, via: &str) -> (bool, String) {
+        let now = names::utc(SystemTime::now());
+        let (ok, msg) = if !self.relaxed {
+            (false, format!("{now} speculor: {via}: nothing to restore"))
+        } else {
+            match self.g.set_userns(self.act) {
+                Ok(()) => {
+                    self.relaxed = false;
+                    (
+                        true,
+                        format!("{now} speculor: {via}: creating user namespaces is cut again"),
+                    )
+                }
+                Err(e) => (false, format!("{now} speculor: {via} failed: {e}")),
+            }
+        };
+        self.log.entry(
+            Priority::Notice,
+            &msg,
+            &[
+                ("SPECULOR_EVENT", "restore".into()),
+                ("SPECULOR_VIA", via.into()),
+            ],
+        );
+        (ok, msg)
+    }
+
+    /// Keeps allow rules current: after a watched directory changes (a
+    /// service started), and every [`REFRESH_EVERY`].
+    fn refresh(&mut self) -> Result<(), String> {
+        let changed = self.watcher.wait(Duration::ZERO).unwrap_or(false);
+        if changed {
+            self.retry_until = Some(Instant::now() + RETRY_FOR);
+        }
+        if !changed && Instant::now() < self.next_refresh {
+            return Ok(());
+        }
+        let res = self.active.resolver.resolve();
+        let unresolved = !res.problems.is_empty();
+        self.summary.resolutions += 1;
+        if res.rules != self.active.rules {
+            self.g
+                .set_allow_rules(&res.rules)
+                .map_err(|e| format!("cannot set allow rules: {e}"))?;
+            let line = format!(
+                "{} rules re-resolved: {} allow rules ({} old keys kept while still running)",
+                names::utc(SystemTime::now()),
+                res.rules.len(),
+                res.retained.len()
+            );
+            self.log.info(&line);
+            warn_problems(&res.problems, &mut self.log);
+            self.active.rules = res.rules;
+        }
+        for dir in self.active.resolver.watch_dirs() {
+            let _ = self.watcher.watch(&dir);
+        }
+        self.next_refresh = match self.retry_until {
+            Some(t) if unresolved && Instant::now() < t => Instant::now() + RETRY_EVERY,
+            _ => Instant::now() + REFRESH_EVERY,
+        };
+        Ok(())
+    }
+
+    /// Answers the control socket. Returns the result of a canary run asked
+    /// for there, if any, so the loop treats a failure like the periodic one.
+    fn serve_control(&mut self) -> Option<Result<String, String>> {
+        let requests = self.control.as_ref()?.pending();
+        let mut canary = None;
+        for req in requests {
+            let reply = match req.command.clone() {
+                Err(e) => control::reply(false, &e),
+                Ok(cmd) => match cmd.as_str() {
+                    "status" => serde_json::to_string(&self.status()).unwrap_or_default(),
+                    "reload" => {
+                        let (ok, msg) = self.reload("control socket");
+                        control::reply(ok, &msg)
+                    }
+                    "relax" => {
+                        let (ok, msg) = self.relax("control socket");
+                        control::reply(ok, &msg)
+                    }
+                    "restore" => {
+                        let (ok, msg) = self.restore("control socket");
+                        control::reply(ok, &msg)
+                    }
+                    "snapshot" => {
+                        let dropped = self.g.dropped().unwrap_or(0);
+                        match &mut self.learning {
+                            Some(l) => match l.snapshot(dropped) {
+                                Ok(()) => {
+                                    control::reply(true, &format!("wrote {}", l.out().display()))
+                                }
+                                Err(e) => control::reply(false, &e),
+                            },
+                            None => control::reply(false, "this process is not learning"),
+                        }
+                    }
+                    _ => {
+                        let r = self.canary_run();
+                        let reply = match &r {
+                            Ok(m) => control::reply(true, m),
+                            Err(m) => control::reply(false, m),
+                        };
+                        canary = Some(r);
+                        reply
+                    }
+                },
+            };
+            req.reply(&reply);
+        }
+        canary
+    }
+
+    /// Runs every working hook's canary again when it is time.
+    fn canary_tick(&mut self) -> Option<String> {
+        let next = self.next_canary?;
+        if Instant::now() < next {
+            return None;
+        }
+        self.next_canary = self.opts.canary_every.map(|d| Instant::now() + d);
+        self.canary_run().err()
+    }
+
+    /// Every hook that proved itself at start proves itself again.
+    fn canary_run(&mut self) -> Result<String, String> {
+        let mut failed = Vec::new();
+        let mut proved = 0;
+        for rec in self.canary.iter_mut().filter(|r| r.working) {
+            let mut result = self.g.self_test(rec.hook, CANARY_TIMEOUT);
+            if sabotaged(rec.hook) {
+                result = SelfTest::Silent;
+            }
+            rec.last = Some(SystemTime::now());
+            match result {
+                SelfTest::Fired => {
+                    proved += 1;
+                    rec.result = "ok".into();
+                }
+                SelfTest::TriggerFailed(why) => {
+                    // The trigger did not reach the kernel: inconclusive.
+                    rec.result = format!("inconclusive: {why}");
+                }
+                other => {
+                    rec.result = format!("failed: {other:?}");
+                    failed.push(format!(
+                        "{} at {} ({other:?})",
+                        rec.hook.name(),
+                        rec.tier.label()
+                    ));
+                }
+            }
+        }
+        if failed.is_empty() {
+            Ok(format!("{proved} hooks proved themselves"))
+        } else {
+            Err(failed.join(", "))
+        }
+    }
+
+    /// D24. Returns whether to exit: only when systemd holds the programs
+    /// and restarts the service; run by hand, exiting would leave the host
+    /// unprotected, so the process stays up, degraded.
+    fn canary_failed(&mut self, why: String) -> bool {
+        let now = names::utc(SystemTime::now());
+        let exit = self.summary.held_by_systemd;
+        let msg = format!(
+            "{now} speculor: CANARY FAILED: {why} stopped proving it works. {}",
+            if exit {
+                "Exiting so systemd restarts speculor, which tests every hook again; the programs \
+                 systemd holds stay attached meanwhile (D24)."
+            } else {
+                "Not under systemd: staying up, degraded; restart speculor to test every hook again."
+            }
+        );
+        self.log.entry(
+            Priority::Crit,
+            &msg,
+            &[("SPECULOR_EVENT", "canary_failed".into())],
+        );
+        let _ = crate::sdnotify::notify(&format!("STATUS=degraded: canary failed: {why}"));
+        self.degraded.push(format!("canary failed: {why}"));
+        if exit {
+            self.summary.canary_failed = Some(why);
+        }
+        exit
+    }
+
+    fn status(&self) -> Status {
+        Status {
+            version: env!("CARGO_PKG_VERSION"),
+            pid: self.me,
+            started: names::utc(self.started),
+            mode: self.mode(),
+            policy: self.policy_path.display().to_string(),
+            policy_loaded: self.active.present.then(|| names::utc(self.active.loaded)),
+            allow_rules: self.active.rules.len(),
+            user_namespace_creation: if !self.active.cut.userns {
+                "open"
+            } else if self.relaxed {
+                "relaxed"
+            } else if self.opts.observe {
+                "audited"
+            } else {
+                "cut"
+            },
+            hooks: self
+                .canary
+                .iter()
+                .map(|c| HookStatus {
+                    hook: c.hook.name(),
+                    tier: c.tier.label(),
+                    working: c.working,
+                    last_canary: c.last.map(names::utc),
+                    canary: c.result.clone(),
+                })
+                .collect(),
+            decisions: Counters {
+                denied: self.summary.denied,
+                allowed_by_rule: self.summary.allowed_by_rule,
+                audited: self.summary.audited,
+                lost: self.g.dropped().unwrap_or(0),
+            },
+            held_by_systemd: self.summary.held_by_systemd,
+            learning: self.learning.as_ref().map(|l| LearningStatus {
+                candidates: l.out().display().to_string(),
+                state: l.state().map(|s| s.display().to_string()),
+                observations: l.observations(),
+                last_snapshot: l.last_snapshot().map(names::utc),
+            }),
+            degraded: self.degraded.clone(),
+        }
+    }
+}
+
+/// What `speculor status` shows.
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub version: &'static str,
+    pub pid: u32,
+    pub started: String,
+    pub mode: &'static str,
+    pub policy: String,
+    /// When the policy in force was read; `None`: no policy file.
+    pub policy_loaded: Option<String>,
+    pub allow_rules: usize,
+    pub user_namespace_creation: &'static str,
+    pub hooks: Vec<HookStatus>,
+    pub decisions: Counters,
+    pub held_by_systemd: bool,
+    pub learning: Option<LearningStatus>,
+    pub degraded: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HookStatus {
+    pub hook: &'static str,
+    pub tier: &'static str,
+    pub working: bool,
+    pub last_canary: Option<String>,
+    pub canary: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Counters {
+    pub denied: u64,
+    pub allowed_by_rule: u64,
+    pub audited: u64,
+    pub lost: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LearningStatus {
+    pub candidates: String,
+    pub state: Option<String>,
+    pub observations: usize,
+    pub last_snapshot: Option<String>,
+}
+
+/// Whether the policy in force cuts (denies, or under --observe would deny)
+/// the operation of `e`, as opposed to auditing it only for learning.
+fn cut_covers(cut: &Cut, relaxed: bool, e: &GuardEvent) -> bool {
+    let inside = e.reason & REASON_USERNS != 0;
+    match e.hook {
+        Hook::SocketCreate if inside => {
+            let f = e.family as u32;
+            policy::inside_sockets(&cut.userns_inside)
+                .iter()
+                .any(|&(cf, cp)| cf == f && (cp.is_none() || cp == Some(e.protocol)))
+        }
+        Hook::SocketCreate => cut.socket_families.resolve().contains(&(e.family as u32)),
+        Hook::UsernsCreate => cut.userns && !relaxed,
+        Hook::SocketSetsockopt if inside => cut.userns_inside.contains(&UsernsOp::Xtables),
+        Hook::SocketSetsockopt => !cut.socket_options.is_empty(),
+        Hook::FsContextParseParam => policy::inside_cuts(&cut.userns_inside, &Operation::of(e)),
+        Hook::NetlinkSend => cut.userns_inside.contains(&UsernsOp::NetSched),
+        Hook::KernelModuleRequest => cut.module_autoload,
+        Hook::KernelReadFile => {
+            (e.reason & REASON_UNTRUSTED != 0 && cut.module_integrity)
+                || (e.reason & REASON_BLOCKED != 0 && !cut.blocked_modules.is_empty())
+        }
+        Hook::BprmCheck => cut.executor,
+    }
 }
 
 /// Under systemd: hands this guard's programs to the service's descriptor
@@ -353,19 +1037,18 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
 fn handover(
     g: &Guard,
     inherited: Vec<(String, std::os::fd::OwnedFd)>,
-    observe: bool,
-    out: &mut dyn Write,
+    status: &str,
+    log: &mut Log,
 ) -> bool {
     use crate::sdnotify;
     let ours = format!("speculor-{}", std::process::id());
     let held = match sdnotify::store(&ours, &g.link_fds()) {
         Ok(stored) => stored,
         Err(e) => {
-            let _ = writeln!(
-                out,
+            log.warning(&format!(
                 "warning: cannot hand the programs to systemd ({e}); they detach when this \
                  process exits"
-            );
+            ));
             false
         }
     };
@@ -376,7 +1059,7 @@ fn handover(
         .collect();
     for name in &old {
         if let Err(e) = sdnotify::remove(name) {
-            let _ = writeln!(out, "warning: cannot release {name} from systemd: {e}");
+            log.warning(&format!("warning: cannot release {name} from systemd: {e}"));
         }
     }
     let n = inherited.len();
@@ -384,61 +1067,19 @@ fn handover(
     // and proven.
     drop(inherited);
     if n > 0 {
-        let _ = writeln!(
-            out,
+        log.notice(&format!(
             "speculor: took over from the previous process: its {n} programs were released after \
              ours were attached and proven"
-        );
+        ));
     }
     if held {
-        let _ = writeln!(
-            out,
+        log.info(
             "speculor: programs handed to systemd: they stay attached across a crash, restart or \
-             upgrade of this service, and detach when it stops"
+             upgrade of this service, and detach when it stops",
         );
     }
-    let _ = sdnotify::notify(if observe {
-        "READY=1\nSTATUS=observing"
-    } else {
-        "READY=1\nSTATUS=enforcing"
-    });
+    let _ = sdnotify::notify(&format!("READY=1\nSTATUS={status}"));
     held
-}
-
-/// Reports the decisions the kernel counted instead of reporting since the
-/// last call, one line per kind, and adds them to the summary.
-fn report_repeats(
-    g: &Guard,
-    first: &HashMap<AggKey, String>,
-    every: Duration,
-    summary: &mut Summary,
-    out: &mut dyn Write,
-) {
-    let Ok(repeats) = g.drain_aggregates() else {
-        return;
-    };
-    let now = names::utc(SystemTime::now());
-    for (key, n) in repeats {
-        match first.get(&key) {
-            Some(line) => {
-                let _ = writeln!(out, "{}", repeat_line(&now, n, every, line));
-                // The first line's verdict says how to count the repeats.
-                let verdict = line.split_whitespace().nth(1).unwrap_or("");
-                match verdict {
-                    "DENY" => summary.denied += n,
-                    "ALLOW" => summary.allowed_by_rule += n,
-                    _ => summary.audited += n,
-                }
-            }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "{now} {n} more decisions whose first report was lost (ring buffer full)"
-                );
-            }
-        }
-    }
-    let _ = out.flush();
 }
 
 /// `<now> 37 more in 10s like: DENY  socket_create ...`: the first report,
@@ -453,84 +1094,36 @@ struct Pending {
     cut: Cut,
     kernel: Vec<KernelApproval>,
     resolver: Resolver,
+    /// The policy file exists (learning only otherwise).
+    present: bool,
 }
 
-fn prepare(policy_path: &Path) -> Result<Pending, String> {
+fn prepare(policy_path: &Path, optional: bool) -> Result<Pending, String> {
+    if optional && !policy_path.exists() {
+        return Ok(Pending {
+            cut: Cut::none(),
+            kernel: Vec::new(),
+            resolver: Resolver::new(Vec::new())?,
+            present: false,
+        });
+    }
     let policy = policy::load_policy(policy_path)?;
-    let Some(cut) = policy.cut else {
-        return Err(format!(
-            "{}: no [cut] table, so nothing would be denied",
-            policy_path.display()
-        ));
+    let cut = match policy.cut {
+        Some(c) => c,
+        None if optional => Cut::none(),
+        None => {
+            return Err(format!(
+                "{}: no [cut] table, so nothing would be denied",
+                policy_path.display()
+            ));
+        }
     };
     Ok(Pending {
         cut,
         kernel: policy.kernel,
         resolver: Resolver::new(policy.allow)?,
+        present: true,
     })
-}
-
-/// SIGHUP: reads the policy again and applies it. A file that does not
-/// parse, or a write that fails, leaves the current policy in force.
-fn reload(
-    policy_path: &Path,
-    g: &Guard,
-    active: &mut Active,
-    working: &[Hook],
-    ksyms: &Ksyms,
-    act: Action,
-    out: &mut dyn Write,
-) {
-    let now = names::utc(SystemTime::now());
-    let Pending {
-        cut,
-        kernel,
-        mut resolver,
-    } = match prepare(policy_path) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                out,
-                "{now} speculor: reload refused, the current policy stays in force. {}",
-                indent_rest(&e)
-            );
-            return;
-        }
-    };
-    let res = resolver.resolve();
-    if let Err(e) = apply(g, &cut, &kernel, &res.rules, ksyms, act, out) {
-        let _ = writeln!(
-            out,
-            "{now} speculor: reload failed, restoring the current policy. {}",
-            indent_rest(&e)
-        );
-        if let Err(e) = apply(
-            g,
-            &active.cut,
-            &active.kernel,
-            &active.rules,
-            ksyms,
-            act,
-            out,
-        ) {
-            let _ = writeln!(out, "{now} speculor: restoring failed too: {e}");
-        }
-        return;
-    }
-    warn_unenforceable(&cut, working, out);
-    warn_problems(&res.problems, out);
-    let _ = writeln!(
-        out,
-        "{now} speculor: policy reloaded: {} allow rules",
-        res.rules.len()
-    );
-    let _ = writeln!(out, "{}", controls(&cut, &Control::for_this_process()));
-    *active = Active {
-        cut,
-        kernel,
-        rules: res.rules,
-        resolver,
-    };
 }
 
 /// A message whose first line continues the log line it starts on and
@@ -545,25 +1138,23 @@ fn indent_rest(msg: &str) -> String {
     s
 }
 
-fn warn_unenforceable(cut: &Cut, working: &[Hook], out: &mut dyn Write) {
+fn warn_unenforceable(cut: &Cut, working: &[Hook], log: &mut Log) {
     for (hook, what) in needs(cut) {
         if !working.contains(&hook) {
-            let _ = writeln!(
-                out,
+            log.warning(&format!(
                 "warning: cannot enforce {what}: {} works at no tier on this kernel",
                 hook.name()
-            );
+            ));
         }
     }
 }
 
-fn warn_problems(problems: &[(usize, String)], out: &mut dyn Write) {
+fn warn_problems(problems: &[(usize, String)], log: &mut Log) {
     for (i, p) in problems {
-        let _ = writeln!(
-            out,
+        log.warning(&format!(
             "warning: allow rule {}: {p} (no rule: denied)",
             rule_no(*i)
-        );
+        ));
     }
 }
 
@@ -649,10 +1240,42 @@ fn inside_note(cut: &Cut) -> String {
     }
 }
 
+/// What the guard does with one operation: the policy's action where it
+/// cuts it; otherwise, while learning, audit, so the operation is seen.
+fn action_for(cut_it: bool, act: Action, learning: bool) -> Action {
+    if cut_it {
+        act
+    } else if learning {
+        Action::Audit
+    } else {
+        Action::None
+    }
+}
+
+/// The operations a policy cuts, with its action, and while learning the
+/// watched ones it does not cut, with audit.
+fn merge<T: PartialEq>(
+    cut: Vec<T>,
+    watched: Vec<T>,
+    act: Action,
+    learning: bool,
+) -> Vec<(T, Action)> {
+    let mut v: Vec<(T, Action)> = Vec::new();
+    for o in watched.into_iter().filter(|_| learning) {
+        if !cut.contains(&o) {
+            v.push((o, Action::Audit));
+        }
+    }
+    v.extend(cut.into_iter().map(|o| (o, act)));
+    v
+}
+
 /// Writes the whole of a policy to the guard: every family, user namespace
 /// creation, the operations cut inside user namespaces, the module stages
 /// and the allow rules. What the policy leaves out is set back to nothing,
-/// so applying a new policy over an old one leaves no trace of the old.
+/// or, while `learning`, to audit, so applying a new policy over an old one
+/// leaves no trace of the old.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     g: &Guard,
     cut: &Cut,
@@ -660,39 +1283,60 @@ fn apply(
     rules: &[AllowRule],
     ksyms: &Ksyms,
     act: Action,
-    out: &mut dyn Write,
+    learning: bool,
+    log: &mut Log,
 ) -> Result<(), String> {
     let err = |what: &str, e: &dyn std::fmt::Display| format!("cannot set {what}: {e}");
     g.set_allow_rules(rules)
         .map_err(|e| err("allow rules", &e))?;
     let families = cut.socket_families.resolve();
     for f in 0..MAX_FAMILY {
-        let a = if families.contains(&f) {
-            act
-        } else {
-            Action::None
-        };
+        let a = action_for(
+            families.contains(&f),
+            act,
+            learning && !learn::EVERYDAY_FAMILIES.contains(&f),
+        );
         g.set_socket_family(f, a)
             .map_err(|e| err("socket families", &e))?;
     }
-    g.set_userns(if cut.userns { act } else { Action::None })
+    g.set_userns(action_for(cut.userns, act, learning))
         .map_err(|e| err("user namespaces", &e))?;
-    g.set_userns_inside(&policy::inside_sockets(&cut.userns_inside), act)
-        .map_err(|e| err("operations inside user namespaces", &e))?;
-    g.set_userns_sockopt(&policy::inside_sockopts(&cut.userns_inside), act)
-        .map_err(|e| err("socket options inside user namespaces", &e))?;
-    g.set_sockopt_rules(&policy::option_sockopts(&cut.socket_options), act)
-        .map_err(|e| err("socket options", &e))?;
+    // The operations learning watches inside user namespaces: the defaults
+    // and overlay.
+    let watched = learn::audited_inside();
+    g.set_userns_inside(&merge(
+        policy::inside_sockets(&cut.userns_inside),
+        policy::inside_sockets(&watched),
+        act,
+        learning,
+    ))
+    .map_err(|e| err("operations inside user namespaces", &e))?;
+    g.set_userns_sockopt(&merge(
+        policy::inside_sockopts(&cut.userns_inside),
+        policy::inside_sockopts(&watched),
+        act,
+        learning,
+    ))
+    .map_err(|e| err("socket options inside user namespaces", &e))?;
+    g.set_sockopt_rules(&merge(
+        policy::option_sockopts(&cut.socket_options),
+        policy::option_sockopts(&policy::SocketOption::ALL),
+        act,
+        learning,
+    ))
+    .map_err(|e| err("socket options", &e))?;
     if g.plan().iter().any(|(h, _)| *h == Hook::NetlinkSend) {
-        g.set_netsched(if cut.userns_inside.contains(&UsernsOp::NetSched) {
-            act
-        } else {
-            Action::None
-        })
+        g.set_netsched(action_for(
+            cut.userns_inside.contains(&UsernsOp::NetSched),
+            act,
+            learning,
+        ))
         .map_err(|e| err("traffic control inside user namespaces", &e))?;
     }
     let (host_only, fs_types) = policy::inside_fs(&cut.userns_inside);
-    g.set_userns_fs(host_only, &fs_types, act)
+    let (_, watched_types) = policy::inside_fs(&watched);
+    let fs_types = merge(fs_types, watched_types, act, learning);
+    g.set_userns_fs(action_for(host_only, act, learning), &fs_types)
         .map_err(|e| err("mounts inside user namespaces", &e))?;
     if cut.module_autoload {
         let risky: Vec<&str> = cut.risky_modules.iter().map(String::as_str).collect();
@@ -709,11 +1353,10 @@ fn apply(
             match ksyms.address(&k.function) {
                 Some(a) => approvals.push((a, k.module.as_deref())),
                 None => {
-                    let _ = writeln!(
-                        out,
+                    log.warning(&format!(
                         "warning: kernel rule for {}: no such function in this kernel",
                         k.function
-                    );
+                    ));
                 }
             }
         }
@@ -729,15 +1372,17 @@ fn apply(
     } else {
         g.disable_kmod_matrix()
             .map_err(|e| err("module matrix", &e))?;
+        g.set_module_default(action_for(false, act, learning))
+            .map_err(|e| err("module requests", &e))?;
     }
     let blocked: Vec<&str> = cut.blocked_modules.iter().map(String::as_str).collect();
     g.set_blocked_modules(&blocked)
         .map_err(|e| err("blocked modules", &e))?;
-    let on = |b: bool| if b { act } else { Action::None };
     g.set_load_policy(&LoadPolicy {
-        integrity: on(cut.module_integrity),
-        blocked: on(!blocked.is_empty()),
-        executor: on(cut.executor),
+        integrity: action_for(cut.module_integrity, act, learning),
+        // A shield's block: nothing for learning to watch.
+        blocked: action_for(!blocked.is_empty(), act, false),
+        executor: action_for(cut.executor, act, learning),
     })
     .map_err(|e| err("load and executor stages", &e))?;
     Ok(())
@@ -756,6 +1401,52 @@ fn program(e: &GuardEvent) -> String {
 
 /// One decision as a line: time, verdict, operation, who, why.
 pub fn describe(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> String {
+    decision(e, ksyms, users).line()
+}
+
+/// A decision taken apart, for its line and its journal fields.
+struct Decision {
+    verdict: &'static str,
+    op: String,
+    file: String,
+    who: String,
+    why: Vec<&'static str>,
+}
+
+impl Decision {
+    fn line(&self) -> String {
+        format!(
+            "{} {} {}{}  {}  [{}]",
+            names::utc(SystemTime::now()),
+            self.verdict,
+            self.op,
+            self.file,
+            self.who,
+            self.why.join(", ")
+        )
+    }
+
+    /// Searchable fields: `journalctl SPECULOR_VERDICT=DENY SPECULOR_HOOK=...`.
+    fn fields(&self, e: &GuardEvent) -> Vec<(&'static str, String)> {
+        let mut f = vec![
+            ("SPECULOR_EVENT", "decision".to_string()),
+            ("SPECULOR_VERDICT", self.verdict.trim().to_string()),
+            ("SPECULOR_HOOK", e.hook.name().to_string()),
+            ("SPECULOR_OPERATION", self.op.clone()),
+            ("SPECULOR_REASON", self.why.join(", ")),
+        ];
+        if e.origin.kthread {
+            f.push(("SPECULOR_PROGRAM", self.who.clone()));
+        } else {
+            f.push(("SPECULOR_PROGRAM", program(e)));
+            f.push(("SPECULOR_UID", e.euid.to_string()));
+            f.push(("SPECULOR_PID", e.tgid.to_string()));
+        }
+        f
+    }
+}
+
+fn decision(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> Decision {
     let verdict = if e.denied {
         "DENY "
     } else if e.allowed {
@@ -836,11 +1527,13 @@ pub fn describe(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> 
     } else {
         Operation::of(e).describe()
     };
-    format!(
-        "{} {verdict} {op}{file}  {who}  [{}]",
-        names::utc(SystemTime::now()),
-        why.join(", ")
-    )
+    Decision {
+        verdict,
+        op,
+        file,
+        who,
+        why,
+    }
 }
 
 /// For a denial an operator may need to undo, how to: `(dedup key, text)`.

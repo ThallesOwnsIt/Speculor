@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use speculor_agent::posture::{self, render, sysroot::SysRoot};
-use speculor_agent::{enforce, learn, policy};
+use speculor_agent::{control, enforce, journal, learn, policy};
 use speculor_bpf::allowlist::{Resolver, Service};
 use speculor_bpf::guard::{Hook, Tier};
 
@@ -69,6 +69,56 @@ enum Command {
         /// Stop after this many seconds (default: run until stopped).
         #[arg(long)]
         duration: Option<u64>,
+    },
+    /// The service (D23, D24): applies the policy when there is one, learns
+    /// in the background all the time, answers `speculor status` and
+    /// `speculor ctl`, and re-runs every hook's self-test periodically.
+    /// Without a policy file it only learns. Needs root.
+    Daemon {
+        /// Policy file; missing means learning only until one is written and
+        /// reloaded.
+        #[arg(long, default_value = "/etc/speculor/policy.toml")]
+        policy: PathBuf,
+        /// Report what the policy would deny, deny nothing.
+        #[arg(long)]
+        observe: bool,
+        /// Where background learning writes candidate rules.
+        #[arg(long, default_value = "/var/lib/speculor/learned.toml")]
+        learned: PathBuf,
+        /// The learning carried across restarts and reboots.
+        #[arg(long, default_value = "/var/lib/speculor/learn-state.json")]
+        state: PathBuf,
+        /// Control socket for `speculor status` and `speculor ctl`.
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
+        /// Seconds between periodic self-tests of every hook; 0 turns them off.
+        #[arg(long, default_value_t = 300)]
+        canary_every: u64,
+        /// `text` (journal entries with fields under systemd) or `json`.
+        #[arg(long, default_value = "text")]
+        log_format: String,
+        /// Stop after this many seconds (labs).
+        #[arg(long, hide = true)]
+        duration: Option<u64>,
+    },
+    /// Show what the running daemon does: mode, policy, hooks and their last
+    /// self-test, decisions, learning. Needs root.
+    Status {
+        /// Print the daemon's JSON as is.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
+    },
+    /// Steer the running daemon: reload (the policy), relax (stop cutting
+    /// user namespace creation at once; operations inside stay cut), restore
+    /// (cut it again), snapshot (write what was learned now), canary (prove
+    /// every hook now). Needs root.
+    Ctl {
+        /// reload, relax, restore, snapshot or canary.
+        command: String,
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
     },
     /// Work with allow-rule policy files.
     Policy {
@@ -158,23 +208,78 @@ fn main() -> ExitCode {
             let opts = enforce::Options {
                 observe,
                 duration: duration.map(Duration::from_secs),
+                ..enforce::Options::default()
             };
-            let mut out = std::io::stdout();
-            match enforce::run(&policy, opts, &mut out) {
-                Ok(s) => write_stdout(&format!(
-                    "speculor: {} {} denied, {} allowed by rule, {} audited, {} lost, {} resolutions\n",
-                    if s.held_by_systemd {
-                        "exiting; systemd holds the programs until it starts speculor again or \
-                         stops it."
+            run_agent(&policy, opts)
+        }
+        Command::Daemon {
+            policy,
+            observe,
+            learned,
+            state,
+            control,
+            canary_every,
+            log_format,
+            duration,
+        } => {
+            let log = match log_format.as_str() {
+                "text" => journal::Format::Text,
+                "json" => journal::Format::Json,
+                other => {
+                    eprintln!("speculor: --log-format must be text or json, not {other:?}");
+                    return ExitCode::from(2);
+                }
+            };
+            let opts = enforce::Options {
+                observe,
+                duration: duration.map(Duration::from_secs),
+                learn: Some(enforce::LearnOpts {
+                    out: learned,
+                    state: Some(state),
+                }),
+                control: Some(control),
+                canary_every: (canary_every > 0).then(|| Duration::from_secs(canary_every)),
+                log,
+                policy_optional: true,
+            };
+            run_agent(&policy, opts)
+        }
+        Command::Status { json, control } => match control::request(&control, "status") {
+            Ok(reply) if json => write_stdout(&reply),
+            Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply) {
+                Ok(v) if v.get("ok") == Some(&serde_json::Value::Bool(false)) => {
+                    eprintln!("speculor: {}", v["message"].as_str().unwrap_or(&reply));
+                    ExitCode::from(1)
+                }
+                Ok(v) => write_stdout(&status_text(&v)),
+                Err(e) => {
+                    eprintln!("speculor: unreadable reply ({e}): {reply}");
+                    ExitCode::from(2)
+                }
+            },
+            Err(e) => {
+                eprintln!("speculor: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Command::Ctl { command, control } => {
+            if command == "status" || !control::COMMANDS.contains(&command.as_str()) {
+                eprintln!(
+                    "speculor: ctl takes reload, relax, restore, snapshot or canary, not {command:?}"
+                );
+                return ExitCode::from(2);
+            }
+            match control::request(&control, &command) {
+                Ok(reply) => {
+                    let v: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+                    let msg = v["message"].as_str().unwrap_or(reply.trim());
+                    if v["ok"] == serde_json::Value::Bool(true) {
+                        write_stdout(&format!("{msg}\n"))
                     } else {
-                        "detached."
-                    },
-                    s.denied,
-                    s.allowed_by_rule,
-                    s.audited,
-                    s.dropped,
-                    s.resolutions
-                )),
+                        eprintln!("speculor: {msg}");
+                        ExitCode::from(1)
+                    }
+                }
                 Err(e) => {
                     eprintln!("speculor: {e}");
                     ExitCode::from(2)
@@ -185,6 +290,112 @@ fn main() -> ExitCode {
             action: PolicyCommand::Check { file },
         } => policy_check(&file),
     }
+}
+
+/// Runs `enforce` or `daemon` and prints the closing line. Exit 3: the
+/// periodic canary failed and systemd should restart the service (D24).
+fn run_agent(policy: &Path, opts: enforce::Options) -> ExitCode {
+    let mut out = std::io::stdout();
+    match enforce::run(policy, opts, &mut out) {
+        Ok(s) => {
+            let code = write_stdout(&format!(
+                "speculor: {} {} denied, {} allowed by rule, {} audited, {} lost, {} resolutions\n",
+                if s.held_by_systemd {
+                    "exiting; systemd holds the programs until it starts speculor again or stops it."
+                } else {
+                    "detached."
+                },
+                s.denied,
+                s.allowed_by_rule,
+                s.audited,
+                s.dropped,
+                s.resolutions
+            ));
+            if s.canary_failed.is_some() {
+                ExitCode::from(3)
+            } else {
+                code
+            }
+        }
+        Err(e) => {
+            eprintln!("speculor: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `speculor status` for people.
+fn status_text(v: &serde_json::Value) -> String {
+    let s = |k: &str| v[k].as_str().unwrap_or("?").to_string();
+    let mut out = format!(
+        "speculor {} · pid {} · since {}\nmode: {}\npolicy: {} ({})\nuser namespace creation: {}\n",
+        s("version"),
+        v["pid"],
+        s("started"),
+        s("mode"),
+        s("policy"),
+        match v["policy_loaded"].as_str() {
+            Some(t) => format!("{} allow rules, loaded {t}", v["allow_rules"]),
+            None => "no policy file: learning only".into(),
+        },
+        s("user_namespace_creation"),
+    );
+    out += &format!(
+        "decisions: {} denied, {} allowed by rule, {} audited, {} lost\n",
+        v["decisions"]["denied"],
+        v["decisions"]["allowed_by_rule"],
+        v["decisions"]["audited"],
+        v["decisions"]["lost"]
+    );
+    out += &format!(
+        "programs held by systemd across restarts: {}\nhooks:\n",
+        if v["held_by_systemd"] == serde_json::Value::Bool(true) {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    for h in v["hooks"].as_array().into_iter().flatten() {
+        out += &format!(
+            "  {:<22} {:<4} {}{}\n",
+            h["hook"].as_str().unwrap_or("?"),
+            h["tier"].as_str().unwrap_or("?"),
+            h["canary"].as_str().unwrap_or("?"),
+            h["last_canary"]
+                .as_str()
+                .map(|t| format!(" (last self-test {t})"))
+                .unwrap_or_default()
+        );
+    }
+    match v["learning"].as_object() {
+        Some(l) => {
+            out += &format!(
+                "learning: {} observations; candidates in {}{}\n",
+                l["observations"],
+                l["candidates"].as_str().unwrap_or("?"),
+                l["last_snapshot"]
+                    .as_str()
+                    .map(|t| format!(", written {t}"))
+                    .unwrap_or_default()
+            );
+        }
+        None => out += "learning: off\n",
+    }
+    let degraded: Vec<&str> = v["degraded"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str())
+        .collect();
+    if degraded.is_empty() {
+        out += "health: ok\n";
+    } else {
+        out += "health: DEGRADED\n";
+        for d in degraded {
+            out += &format!("  - {d}\n");
+        }
+    }
+    out
 }
 
 fn policy_check(file: &Path) -> ExitCode {

@@ -10,6 +10,11 @@ goes away when the service stops.
 
 Usage (root, in the VM): fake-systemd.py <speculor> <policy> <probe...>
 The probe is a command that exits 1 when the cut denies it, 0 when not.
+
+FAKE_SYSTEMD_SCENARIO=canary runs `speculor daemon` instead, with its
+periodic self-test made to fail (debug builds only): the daemon must exit
+with status 3, the cut must hold while no process runs, and the restarted
+daemon must take over without a gap (D24, scripts/vm-daemon.sh).
 """
 
 import os
@@ -71,7 +76,7 @@ def probe():
     return subprocess.run(PROBE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
 
 
-def spawn(log):
+def spawn(log, daemon=False, sabotage=None):
     """Starts speculor like systemd would: stored descriptors at 3.."""
     names, fds = [], []
     for name, lst in store.items():
@@ -102,7 +107,15 @@ def spawn(log):
             if not fds:
                 for k in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
                     del env[k]
-            os.execve(SPECULOR, [SPECULOR, "enforce", "--policy", POLICY], env)
+            if sabotage:
+                env["SPECULOR_TEST_CANARY_FAIL"] = sabotage
+            if daemon:
+                argv = [SPECULOR, "daemon", "--policy", POLICY,
+                        "--learned", f"{WORK}/learned.toml", "--state", f"{WORK}/state.json",
+                        "--control", f"{WORK}/ctl.sock", "--canary-every", "2"]
+            else:
+                argv = [SPECULOR, "enforce", "--policy", POLICY]
+            os.execve(SPECULOR, argv, env)
         finally:
             os._exit(127)
     return pid
@@ -122,6 +135,53 @@ def wait_ready(pid, timeout, probe_every=None):
             break
     return leaked
 
+
+def canary_scenario():
+    print("== daemon A, whose periodic self-test is made to fail", flush=True)
+    a = spawn(f"{WORK}/a.log", daemon=True, sabotage="socket_create")
+    wait_ready(a, 60)
+    check("A is ready", "any" in ready)
+    check("cut holds under A", probe() == 1)
+    status = None
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        pump(0.25)
+        done, st = os.waitpid(a, os.WNOHANG)
+        if done:
+            status = os.waitstatus_to_exitcode(st)
+            break
+    log_a = open(f"{WORK}/a.log").read()
+    check("A exits with status 3 when a hook stops proving itself", status == 3, f"status {status}")
+    check("A says why and that systemd keeps the programs", "CANARY FAILED: socket_create" in log_a
+          and "programs systemd holds stay attached meanwhile" in log_a)
+    check("cut still holds while no process runs", probe() == 1)
+    print("== systemd restarts it: daemon B takes over (probing all along)", flush=True)
+    b = spawn(f"{WORK}/b.log", daemon=True)
+    leaked = wait_ready(b, 60, probe_every=0.1)
+    check("B is ready", "any" in ready)
+    check("no probe got through while B started", leaked == 0, f"{leaked} got through")
+    pump(0.5)
+    check("only B's programs are stored now", list(store) == [f"speculor-{b}"], str(list(store)))
+    check("B says it took over", "took over from the previous process" in open(f"{WORK}/b.log").read())
+    time.sleep(3)
+    check("B's own self-tests pass (it stays up)", os.waitpid(b, os.WNOHANG) == (0, 0))
+    os.kill(b, signal.SIGTERM)
+    os.waitpid(b, 0)
+    for lst in store.values():
+        for fd in lst:
+            os.close(fd)
+    store.clear()
+    time.sleep(0.5)
+    check("nothing is left once the store is closed", probe() == 0)
+    for name in ("a", "b"):
+        for line in open(f"{WORK}/{name}.log").read().splitlines()[:10]:
+            print(f"  | {name}: {line}")
+    print(f"Summary: {'all checks passed' if fails == 0 else f'{fails} check(s) failed'}")
+    sys.exit(0)
+
+
+if os.environ.get("FAKE_SYSTEMD_SCENARIO") == "canary":
+    canary_scenario()
 
 print("== start A (no stored programs)", flush=True)
 a = spawn(f"{WORK}/a.log")

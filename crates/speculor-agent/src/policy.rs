@@ -471,6 +471,35 @@ pub struct Cut {
     pub executor: bool,
 }
 
+impl Cut {
+    /// Cuts nothing: the daemon learning without a policy.
+    pub fn none() -> Self {
+        Self {
+            socket_families: Families::None,
+            userns: false,
+            userns_inside: Vec::new(),
+            socket_options: Vec::new(),
+            module_autoload: false,
+            risky_modules: Vec::new(),
+            blocked_modules: Vec::new(),
+            module_integrity: false,
+            executor: false,
+        }
+    }
+
+    /// Whether it cuts nothing at all.
+    pub fn is_empty(&self) -> bool {
+        self.socket_families.resolve().is_empty()
+            && !self.userns
+            && self.userns_inside.is_empty()
+            && self.socket_options.is_empty()
+            && !self.module_autoload
+            && self.blocked_modules.is_empty()
+            && !self.module_integrity
+            && !self.executor
+    }
+}
+
 /// An approved (kernel function, module) pair; `None` = any module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelApproval {

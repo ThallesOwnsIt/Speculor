@@ -14,7 +14,7 @@
 
 pub mod names;
 mod render;
-mod state;
+pub mod state;
 pub mod stop;
 pub mod userns;
 
@@ -940,6 +940,11 @@ pub fn audited_inside() -> Vec<crate::policy::UsernsOp> {
     v
 }
 
+/// Every entry of `ops` with [`Action::Audit`].
+fn audit<T>(ops: Vec<T>) -> Vec<(T, Action)> {
+    ops.into_iter().map(|o| (o, Action::Audit)).collect()
+}
+
 /// Sets every operation a shield could cut to audit: the rare families,
 /// TCP upper-layer protocols, and inside user namespaces the operations P9
 /// cuts there by default.
@@ -950,26 +955,32 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
                 .filter(|f| !EVERYDAY_FAMILIES.contains(f))
                 .try_for_each(|f| g.set_socket_family(f, Action::Audit))
                 .and_then(|()| {
-                    g.set_userns_inside(
-                        &crate::policy::inside_sockets(&crate::policy::default_userns_inside()),
-                        Action::Audit,
-                    )
+                    g.set_userns_inside(&audit(crate::policy::inside_sockets(
+                        &crate::policy::default_userns_inside(),
+                    )))
                 }),
             Hook::SocketSetsockopt => g
-                .set_userns_sockopt(
-                    &crate::policy::inside_sockopts(&crate::policy::default_userns_inside()),
-                    Action::Audit,
-                )
+                .set_userns_sockopt(&audit(crate::policy::inside_sockopts(
+                    &crate::policy::default_userns_inside(),
+                )))
                 .and_then(|()| {
-                    g.set_sockopt_rules(
-                        &crate::policy::option_sockopts(&crate::policy::SocketOption::ALL),
-                        Action::Audit,
-                    )
+                    g.set_sockopt_rules(&audit(crate::policy::option_sockopts(
+                        &crate::policy::SocketOption::ALL,
+                    )))
                 }),
             Hook::FsContextParseParam => {
                 let audited = audited_inside();
                 let (host_only, types) = crate::policy::inside_fs(&audited);
-                g.set_userns_fs(host_only, &types, Action::Audit)
+                let types: Vec<(&str, Action)> =
+                    types.into_iter().map(|t| (t, Action::Audit)).collect();
+                g.set_userns_fs(
+                    if host_only {
+                        Action::Audit
+                    } else {
+                        Action::None
+                    },
+                    &types,
+                )
             }
             Hook::UsernsCreate => g.set_userns(Action::Audit),
             Hook::NetlinkSend => g.set_netsched(Action::Audit),
@@ -979,6 +990,156 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
         set.map_err(|e| format!("cannot set {} to audit: {e}", hook.name()))?;
     }
     Ok(())
+}
+
+/// One learning session over a guard that is already auditing: what
+/// `learn` runs alone and the daemon runs beside enforcement (D23). It
+/// continues the learning recorded in `state` and writes the candidates
+/// and the state every [`SNAPSHOT_EVERY`].
+pub struct LearnSession {
+    learner: Learner,
+    session: Session,
+    out: PathBuf,
+    state: Option<PathBuf>,
+    prior_dropped: u64,
+    prior_existing: Option<Option<Vec<userns::ExistingUserns>>>,
+    userns_at_start: Option<Vec<userns::ExistingUserns>>,
+    next_snapshot: Instant,
+    last_snapshot: Option<SystemTime>,
+}
+
+impl std::fmt::Debug for LearnSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LearnSession")
+            .field("out", &self.out)
+            .field("state", &self.state)
+            .field("observations", &self.observations())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LearnSession {
+    /// `earlier`: what `state::load(state)` read, checked before the guard
+    /// was loaded.
+    pub fn begin(
+        out: &Path,
+        state: Option<&Path>,
+        earlier: Option<state::Earlier>,
+        tiers: Vec<(Hook, Tier)>,
+        unverified: Vec<(Hook, String)>,
+    ) -> Self {
+        // Containers and sandboxes started before the session create no user
+        // namespace while it runs; look for the ones they live in.
+        let userns_at_start = userns::scan(Path::new("/proc"));
+        let session = Session {
+            boot_id: read_trimmed("/proc/sys/kernel/random/boot_id"),
+            history: earlier
+                .as_ref()
+                .map(|e| e.sessions.clone())
+                .unwrap_or_default(),
+            host: read_trimmed("/proc/sys/kernel/hostname"),
+            kernel: read_trimmed("/proc/sys/kernel/osrelease"),
+            started: SystemTime::now(),
+            ended: SystemTime::now(),
+            tiers,
+            unverified,
+            dropped: 0,
+            existing_userns: state::combine_userns(
+                earlier.as_ref().map(|e| &e.existing_userns),
+                userns_at_start.clone(),
+            ),
+        };
+        let mut learner = Learner::new();
+        let (prior_dropped, prior_existing) = match earlier {
+            Some(e) => {
+                learner.prior = e.observations;
+                learner.events = e.events;
+                (e.dropped, Some(e.existing_userns))
+            }
+            None => (0, None),
+        };
+        Self {
+            learner,
+            session,
+            out: out.to_path_buf(),
+            state: state.map(Path::to_path_buf),
+            prior_dropped,
+            prior_existing,
+            userns_at_start,
+            next_snapshot: Instant::now() + SNAPSHOT_EVERY,
+            last_snapshot: None,
+        }
+    }
+
+    pub fn record(&mut self, e: &GuardEvent) {
+        self.learner.record(e, SystemTime::now());
+    }
+
+    /// Decisions the kernel counted instead of reporting.
+    pub fn add_repeats(&mut self, repeats: &[(guard::AggKey, u64)]) {
+        self.learner.add_repeats(repeats, SystemTime::now());
+    }
+
+    /// Whether a snapshot is due.
+    pub fn due(&self) -> bool {
+        Instant::now() >= self.next_snapshot
+    }
+
+    /// Writes the candidates and the state now. `dropped`: events the
+    /// guard lost so far.
+    pub fn snapshot(&mut self, dropped: u64) -> Result<(), String> {
+        self.session.ended = SystemTime::now();
+        self.session.dropped = self.prior_dropped + dropped;
+        self.save()?;
+        self.next_snapshot = Instant::now() + SNAPSHOT_EVERY;
+        self.last_snapshot = Some(SystemTime::now());
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), String> {
+        write_private(&self.out, &toml(&self.learner, &self.session))?;
+        match &self.state {
+            Some(p) => write_private(p, &state::save(&self.learner, &self.session)?),
+            None => Ok(()),
+        }
+    }
+
+    /// Observations so far (this session's and the earlier ones').
+    pub fn observations(&self) -> usize {
+        self.learner.observations().len()
+    }
+
+    pub fn out(&self) -> &Path {
+        &self.out
+    }
+
+    pub fn state(&self) -> Option<&Path> {
+        self.state.as_deref()
+    }
+
+    pub fn last_snapshot(&self) -> Option<SystemTime> {
+        self.last_snapshot
+    }
+
+    /// Ends the session: the user namespaces seen at the end join those
+    /// seen at the start, and the result is written one last time.
+    pub fn finish(mut self, dropped: u64) -> Result<(Learner, Session), String> {
+        self.session.ended = SystemTime::now();
+        self.session.dropped = self.prior_dropped + dropped;
+        let this_session = match (
+            self.userns_at_start.take(),
+            userns::scan(Path::new("/proc")),
+        ) {
+            (Some(a), Some(b)) => Some(userns::merge(a, b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        self.session.existing_userns =
+            state::combine_userns(self.prior_existing.as_ref(), this_session);
+        self.learner.finish();
+        self.save()?;
+        Ok((self.learner, self.session))
+    }
 }
 
 /// Runs a learning session for `duration` (`None`: until Ctrl-C or
@@ -1025,89 +1186,37 @@ pub fn run(
         .map_err(|e| format!("cannot enable aggregation: {e}"))?;
     stop::install().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     started(&g.plan());
-    // Containers and sandboxes started before the session create no user
-    // namespace while it runs; look for the ones they live in.
-    let userns_at_start = userns::scan(Path::new("/proc"));
-
-    let mut session = Session {
-        boot_id: read_trimmed("/proc/sys/kernel/random/boot_id"),
-        history: earlier
-            .as_ref()
-            .map(|e| e.sessions.clone())
-            .unwrap_or_default(),
-        host: read_trimmed("/proc/sys/kernel/hostname"),
-        kernel: read_trimmed("/proc/sys/kernel/osrelease"),
-        started: SystemTime::now(),
-        ended: SystemTime::now(),
-        tiers: g.plan(),
-        unverified,
-        dropped: 0,
-        existing_userns: state::combine_userns(
-            earlier.as_ref().map(|e| &e.existing_userns),
-            userns_at_start.clone(),
-        ),
-    };
-    let mut learner = Learner::new();
-    let (prior_dropped, prior_existing) = match earlier {
-        Some(e) => {
-            learner.prior = e.observations;
-            learner.events = e.events;
-            (e.dropped, Some(e.existing_userns))
-        }
-        None => (0, None),
-    };
+    let mut learning = LearnSession::begin(out, state_path, earlier, g.plan(), unverified);
     let deadline = duration.map(|d| Instant::now() + d);
-    let mut next_snapshot = Instant::now() + SNAPSHOT_EVERY;
-    let save = |learner: &Learner, session: &Session| -> Result<(), String> {
-        write_private(out, &toml(learner, session))?;
-        match state_path {
-            Some(p) => write_private(p, &state::save(learner, session)?),
-            None => Ok(()),
-        }
-    };
     while deadline.is_none_or(|d| Instant::now() < d) && !stop::requested() {
         match g.poll_events(Duration::from_millis(250)) {
             Ok(events) => {
-                let now = SystemTime::now();
                 for e in &events {
-                    learner.record(e, now);
+                    learning.record(e);
                 }
             }
             Err(_) if stop::requested() => break,
             Err(e) => return Err(format!("reading events: {e}")),
         }
-        if Instant::now() >= next_snapshot {
+        if learning.due() {
             if let Ok(repeats) = g.drain_aggregates() {
-                learner.add_repeats(&repeats, SystemTime::now());
+                learning.add_repeats(&repeats);
             }
-            session.ended = SystemTime::now();
-            session.dropped = prior_dropped + g.dropped().unwrap_or(0);
-            save(&learner, &session)?;
-            next_snapshot += SNAPSHOT_EVERY;
+            learning.snapshot(g.dropped().unwrap_or(0))?;
         }
     }
     // Events still queued when the session ends.
     if let Ok(events) = g.poll_events(Duration::from_millis(100)) {
-        let now = SystemTime::now();
         for e in &events {
-            learner.record(e, now);
+            learning.record(e);
         }
     }
     if let Ok(repeats) = g.drain_aggregates() {
-        learner.add_repeats(&repeats, SystemTime::now());
+        learning.add_repeats(&repeats);
     }
-    session.ended = SystemTime::now();
-    session.dropped = prior_dropped + g.dropped().unwrap_or(0);
-    let this_session = match (userns_at_start, userns::scan(Path::new("/proc"))) {
-        (Some(a), Some(b)) => Some(userns::merge(a, b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    session.existing_userns = state::combine_userns(prior_existing.as_ref(), this_session);
+    let dropped = g.dropped().unwrap_or(0);
     drop(g);
-    learner.finish();
-    save(&learner, &session)?;
-    Ok((learner, session))
+    learning.finish(dropped)
 }
 
 pub fn is_root() -> bool {

@@ -4,7 +4,9 @@
 //! host really uses and proposes allow rules; [`policy`] reads them back;
 //! [`enforce`] applies a policy in the foreground.
 
+pub mod control;
 pub mod enforce;
+pub mod journal;
 pub mod learn;
 pub mod policy;
 pub mod posture;

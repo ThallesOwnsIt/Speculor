@@ -1038,14 +1038,15 @@ impl Guard {
     /// Replaces the mount cuts for mounts set up from a user namespace other
     /// than the initial one (ADR 0006): `host_only` cuts every filesystem
     /// only the host can mount (no `FS_USERNS_MOUNT`); `types` names more,
-    /// as the kernel calls them (`cgroup` is v1, `overlay`, `fuse`).
-    /// [`Action::None`] cuts nothing.
+    /// as the kernel calls them (`cgroup` is v1, `overlay`, `fuse`), each
+    /// with its action. [`Action::None`] cuts nothing.
     pub fn set_userns_fs(
         &self,
-        host_only: bool,
-        types: &[&str],
-        action: Action,
+        host_only: Action,
+        types: &[(&str, Action)],
     ) -> libbpf_rs::Result<()> {
+        let types: Vec<&(&str, Action)> =
+            types.iter().filter(|(_, a)| *a != Action::None).collect();
         if types.len() > USERNS_FS_MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1053,26 +1054,23 @@ impl Guard {
             )
             .into());
         }
-        let wanted: Vec<Vec<u8>> = if action == Action::None {
-            Vec::new()
-        } else {
-            types
-                .iter()
-                .map(|t| module_key(t).map(|k| k.to_vec()))
-                .collect::<io::Result<_>>()?
-        };
+        let wanted: Vec<(Vec<u8>, Action)> = types
+            .iter()
+            .map(|(t, a)| module_key(t).map(|k| (k.to_vec(), *a)))
+            .collect::<io::Result<_>>()?;
         let map = &self.skel.maps.userns_fs;
-        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
-        for k in &wanted {
-            map.update(k, &[action as u8], MapFlags::ANY)?;
+        let stale: Vec<Vec<u8>> = map
+            .keys()
+            .filter(|k| !wanted.iter().any(|(w, _)| w == k))
+            .collect();
+        for (k, a) in &wanted {
+            map.update(k, &[*a as u8], MapFlags::ANY)?;
         }
         for k in stale {
             map.delete(&k)?;
         }
         let mut cfg = [0u8; 8];
-        if host_only {
-            cfg[0] = action as u8;
-        }
+        cfg[0] = host_only as u8;
         self.skel
             .maps
             .fs_cfg
@@ -1082,7 +1080,7 @@ impl Guard {
     /// Replaces the socket options, `(level, option name)`, cut on sockets of
     /// a network namespace owned by a user namespace other than the initial
     /// one (ADR 0006). An empty list, or [`Action::None`], cuts nothing.
-    pub fn set_userns_sockopt(&self, opts: &[(i32, i32)], action: Action) -> libbpf_rs::Result<()> {
+    pub fn set_userns_sockopt(&self, opts: &[((i32, i32), Action)]) -> libbpf_rs::Result<()> {
         if opts.len() > USERNS_SOCKOPT_MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1090,7 +1088,7 @@ impl Guard {
             )
             .into());
         }
-        replace_sockopts(&self.skel.maps.userns_sockopt, opts, action)
+        replace_sockopts(&self.skel.maps.userns_sockopt, opts)
     }
 
     /// Cuts traffic control configuration (rtnetlink qdisc, class, filter,
@@ -1107,7 +1105,7 @@ impl Guard {
     /// today only `(SOL_TCP, TCP_ULP)` reaches the program (the hook lets
     /// every other TCP option through before any lookup). An empty list, or
     /// [`Action::None`], cuts nothing.
-    pub fn set_sockopt_rules(&self, opts: &[(i32, i32)], action: Action) -> libbpf_rs::Result<()> {
+    pub fn set_sockopt_rules(&self, opts: &[((i32, i32), Action)]) -> libbpf_rs::Result<()> {
         if opts.len() > SOCKOPT_RULES_MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1115,18 +1113,19 @@ impl Guard {
             )
             .into());
         }
-        replace_sockopts(&self.skel.maps.sockopt_rules, opts, action)
+        replace_sockopts(&self.skel.maps.sockopt_rules, opts)
     }
 
     /// Replaces the socket operations cut for callers inside a user
     /// namespace (ADR 0006): `(family, protocol)`, `None` for every protocol
-    /// of the family. Callers in the initial user namespace are not affected.
-    /// An empty list, or [`Action::None`], cuts nothing.
-    pub fn set_userns_inside(
-        &self,
-        ops: &[(u32, Option<i32>)],
-        action: Action,
-    ) -> libbpf_rs::Result<()> {
+    /// of the family, each with its action ([`Action::None`] entries are left
+    /// out). Callers in the initial user namespace are not affected.
+    pub fn set_userns_inside(&self, ops: &[((u32, Option<i32>), Action)]) -> libbpf_rs::Result<()> {
+        let ops: Vec<((u32, Option<i32>), Action)> = ops
+            .iter()
+            .copied()
+            .filter(|(_, a)| *a != Action::None)
+            .collect();
         if ops.len() > USERNS_INSIDE_MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1134,8 +1133,8 @@ impl Guard {
             )
             .into());
         }
-        let mut keys = Vec::with_capacity(ops.len());
-        for &(family, protocol) in ops {
+        let mut wanted = Vec::with_capacity(ops.len());
+        for &((family, protocol), action) in &ops {
             if family >= MAX_FAMILY {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1143,24 +1142,18 @@ impl Guard {
                 )
                 .into());
             }
-            keys.push(userns_op_key(family, protocol).to_vec());
+            wanted.push((userns_op_key(family, protocol).to_vec(), action));
         }
         let map = &self.skel.maps.userns_inside;
-        let wanted = if action == Action::None {
-            Vec::new()
-        } else {
-            keys
-        };
         // Entries are added before their family is flagged and removed after
         // it is cleared: a flagged family always has its entries.
-        let families: Vec<u32> = if action == Action::None {
-            Vec::new()
-        } else {
-            ops.iter().map(|(f, _)| *f).collect()
-        };
-        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
-        for k in &wanted {
-            map.update(k, &[action as u8], MapFlags::ANY)?;
+        let families: Vec<u32> = ops.iter().map(|((f, _), _)| *f).collect();
+        let stale: Vec<Vec<u8>> = map
+            .keys()
+            .filter(|k| !wanted.iter().any(|(w, _)| w == k))
+            .collect();
+        for (k, a) in &wanted {
+            map.update(k, &[*a as u8], MapFlags::ANY)?;
         }
         for f in 0..MAX_FAMILY {
             let on = u8::from(families.contains(&f));
@@ -1635,27 +1628,24 @@ fn bpf_lsm_active(list: Option<&str>) -> Option<bool> {
     list.map(|l| l.trim().split(',').any(|lsm| lsm == "bpf"))
 }
 
-/// Writes `opts` (`(level, optname)`) with `action` to a socket-option map,
-/// removing whatever else it held.
-fn replace_sockopts(
-    map: &impl MapCore,
-    opts: &[(i32, i32)],
-    action: Action,
-) -> libbpf_rs::Result<()> {
-    let wanted: Vec<Vec<u8>> = if action == Action::None {
-        Vec::new()
-    } else {
-        opts.iter()
-            .map(|(level, name)| {
-                let mut k = level.to_ne_bytes().to_vec();
-                k.extend_from_slice(&name.to_ne_bytes());
-                k
-            })
-            .collect()
-    };
-    let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
-    for k in &wanted {
-        map.update(k, &[action as u8], MapFlags::ANY)?;
+/// Writes `opts` (`(level, optname)` and its action) to a socket-option map,
+/// removing whatever else it held. [`Action::None`] entries are left out.
+fn replace_sockopts(map: &impl MapCore, opts: &[((i32, i32), Action)]) -> libbpf_rs::Result<()> {
+    let wanted: Vec<(Vec<u8>, Action)> = opts
+        .iter()
+        .filter(|(_, a)| *a != Action::None)
+        .map(|((level, name), a)| {
+            let mut k = level.to_ne_bytes().to_vec();
+            k.extend_from_slice(&name.to_ne_bytes());
+            (k, *a)
+        })
+        .collect();
+    let stale: Vec<Vec<u8>> = map
+        .keys()
+        .filter(|k| !wanted.iter().any(|(w, _)| w == k))
+        .collect();
+    for (k, a) in &wanted {
+        map.update(k, &[*a as u8], MapFlags::ANY)?;
     }
     for k in stale {
         map.delete(&k)?;

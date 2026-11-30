@@ -1,17 +1,27 @@
-# Speculor: denies what /etc/speculor/policy.toml cuts, unless an allow rule
-# matches. Stopping the service detaches everything; a crash, restart or
-# upgrade does not (systemd holds the programs meanwhile).
-# /etc/speculor/speculor.env starts it in --observe (reports, denies nothing);
-# empty SPECULOR_ARGS there to enforce.
+# Speculor (D23, D24): one service. It learns all the time (what a shield
+# could cut, and which program, service and user used it) and, once
+# /etc/speculor/policy.toml exists, applies it too. Without a policy it only
+# learns; candidates for review in /var/lib/speculor/learned.toml. It starts
+# early at every boot, so programs that act only at boot are seen, and keeps
+# one profile across reboots.
+# /etc/speculor/speculor.env starts it in --observe (reports what the policy
+# would deny, denies nothing); empty SPECULOR_ARGS there to enforce.
+# Stopping the service detaches everything; a crash, restart or upgrade does
+# not (systemd holds the programs meanwhile). Every hook proves itself again
+# every 5 minutes; one that stops makes the service exit and restart.
 #
-#   systemctl reload speculor            reload the policy after editing it
-#   systemctl kill -s USR1 speculor      stop cutting user namespace creation
-#                                        at once (operations inside stay cut)
-#   systemctl kill -s USR2 speculor      cut creation again
+#   speculor status                  what it does now (as root)
+#   systemctl reload speculor        reload the policy after editing it
+#   speculor ctl relax               stop cutting user namespace creation at
+#                                    once (operations inside stay cut)
+#   speculor ctl restore             cut it again
+#   speculor ctl snapshot            write what was learned now
 [Unit]
 Description=Speculor: cut the kernel attack surface a host does not use
-After=local-fs.target
-ConditionPathExists=/etc/speculor/policy.toml
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=basic.target shutdown.target
+Conflicts=shutdown.target
 ConditionPathExists=/sys/kernel/btf/vmlinux
 
 [Service]
@@ -23,10 +33,17 @@ NotifyAccess=main
 # the old ones go) and detach when the service stops.
 FileDescriptorStoreMax=32
 EnvironmentFile=-/etc/speculor/speculor.env
-ExecStart=/usr/local/sbin/speculor enforce --policy /etc/speculor/policy.toml $SPECULOR_ARGS
+ExecStart=/usr/local/sbin/speculor daemon $SPECULOR_ARGS
 ExecReload=/bin/kill -HUP $MAINPID
+# What it learns, and its control socket (/run/speculor/control.sock).
+StateDirectory=speculor
+StateDirectoryMode=0700
+RuntimeDirectory=speculor
+RuntimeDirectoryMode=0700
 Restart=on-failure
 RestartSec=2
+# On stop (and at shutdown) it writes what it learned before exiting.
+TimeoutStopSec=90
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=basic.target
