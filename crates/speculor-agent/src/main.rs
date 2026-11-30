@@ -141,6 +141,12 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ShieldCommand {
+    /// Check a shield file and say what it would do on this host (for
+    /// review and for whoever writes shields). Reads files only.
+    Check {
+        /// The shield file (TOML).
+        file: PathBuf,
+    },
     /// Verify a bundle and make it this host's shields; the running daemon
     /// reloads. Needs root.
     Import {
@@ -279,6 +285,9 @@ fn main() -> ExitCode {
             run_agent(&policy, opts)
         }
         Command::Shield {
+            action: ShieldCommand::Check { file },
+        } => shield_check(&file),
+        Command::Shield {
             action:
                 ShieldCommand::Import {
                     bundle,
@@ -365,6 +374,116 @@ fn run_agent(policy: &Path, opts: enforce::Options) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn shield_check(file: &Path) -> ExitCode {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("speculor: {}: {e}", file.display());
+            return ExitCode::from(2);
+        }
+    };
+    let s = match shield::parse(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("speculor: {}: {e}", file.display());
+            return ExitCode::from(1);
+        }
+    };
+    let root = Path::new("/");
+    let facts = shield::KernelFacts::read(root);
+    let applies = s.applies_to(&facts);
+    let (cut, fallback) = shield::cut_in_force(&s, &shield::Modules::read(root), root);
+    let ops = |c: &policy::Cut| {
+        let mut v = Vec::new();
+        let fam = c.socket_families.resolve();
+        if !fam.is_empty() {
+            v.push(format!(
+                "socket families {}",
+                fam.iter()
+                    .map(|f| learn::names::family_name(*f).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if c.userns {
+            v.push("user namespace creation".into());
+        }
+        v.extend(
+            c.userns_inside
+                .iter()
+                .map(|o| format!("inside user namespaces: {}", o.describe())),
+        );
+        v.extend(
+            c.socket_options
+                .iter()
+                .map(|o| format!("socket option {}", o.describe())),
+        );
+        if !c.blocked_modules.is_empty() {
+            v.push(format!("module loads: {}", c.blocked_modules.join(", ")));
+        }
+        v.join("; ")
+    };
+    println!("{}: {} ({:?} shield)", s.id, s.title, s.kind);
+    if let Some(sev) = s.severity {
+        println!("  threat: {} ({sev:?})", s.threat.join(", "));
+    }
+    if let Some(r) = &s.rationale {
+        println!("  rationale: {r}");
+    }
+    println!("  expires: {}", speculor_shield::time::format(s.expires));
+    println!("  cuts: {}", ops(&s.cut));
+    if let Some(fb) = &s.fallback {
+        println!(
+            "  fallback, when {} is in the kernel: {}",
+            fb.when_loaded.join(" or "),
+            ops(&fb.cut)
+        );
+    }
+    for h in &s.allow_hint {
+        println!(
+            "  allow hint: {} ({}; {})",
+            h.name,
+            h.exe
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            h.unit
+                .clone()
+                .unwrap_or_else(|| format!("uid {}", h.euid.unwrap_or(0)))
+        );
+    }
+    if s.all_kernels {
+        println!("  kernels: every kernel");
+    } else {
+        println!("  kernels named: {}", s.kernel.len());
+    }
+    println!(
+        "this host: {} {} kernel package {} ({}), upstream {}",
+        facts.distro,
+        facts.release,
+        facts.source.as_deref().unwrap_or("linux"),
+        facts.package.as_deref().unwrap_or("unknown"),
+        facts.upstream.as_deref().unwrap_or("unknown")
+    );
+    match &applies {
+        shield::Applies::Affected(w) => {
+            println!("  affected: {w}");
+            println!("  it would cut here: {}", ops(&cut));
+            if let Some(m) = fallback {
+                println!("  (fallback on: {m} is already in the kernel)");
+            }
+        }
+        shield::Applies::NotAffected(w) => {
+            println!("  not affected: {w}; the shield stays off here")
+        }
+        shield::Applies::NotHere => {
+            println!("  no line names this kernel; the shield stays off here")
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> ExitCode {
@@ -474,12 +593,33 @@ fn status_text(v: &serde_json::Value) -> String {
         );
         for s in sh["shields"].as_array().into_iter().flatten() {
             out += &format!(
-                "  {:<18} {:<14} {}\n                     {}\n",
+                "  {:<18} {:<14} {} ({} shield)\n                     {}\n",
                 s["id"].as_str().unwrap_or("?"),
                 s["mode"].as_str().unwrap_or("?"),
                 s["title"].as_str().unwrap_or("?"),
+                s["kind"].as_str().unwrap_or("?"),
                 s["why"].as_str().unwrap_or("")
             );
+            if s["covered"] == serde_json::Value::Bool(true) {
+                out += "                     already covered by this host's policy: it adds nothing here\n";
+            }
+            if let Some(m) = s["fallback"].as_str() {
+                out += &format!(
+                    "                     fallback cut on: {m} is already in the kernel\n"
+                );
+            }
+            let hints: Vec<&str> = s["hints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|h| h.as_str())
+                .collect();
+            if !hints.is_empty() {
+                out += &format!(
+                    "                     allows, from its hints: {} (refuse with [shields] refuse_hints)\n",
+                    hints.join(", ")
+                );
+            }
         }
         for w in sh["withdrawn"].as_array().into_iter().flatten() {
             out += &format!(

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Removal stops the service, which detaches everything (it writes what it
+# learned first). An upgrade leaves it running; postinst restarts it.
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl stop speculor.service || true
+  # systemd may close the programs it held a moment after the stop returns
+  # (systemd 255): wait for it, so nothing is attached once removal is done.
+  i=0
+  while [ "$i" -lt 50 ]; do
+    n=$(systemctl show -p NFileDescriptorStore --value speculor.service 2>/dev/null || echo 0)
+    [ "${n:-0}" = 0 ] && break
+    sleep 0.2
+    i=$((i + 1))
+  done
+  [ "${n:-0}" = 0 ] || echo "speculor: systemd still holds $n of its programs; they go when systemd releases them" >&2
+  systemctl disable speculor.service || true
+fi
+exit 0

@@ -1,0 +1,43 @@
+#!/bin/sh
+# speculor.service learns all the time; without /etc/speculor/policy.toml it
+# denies nothing, so it starts on install (the sooner it sees a boot, the
+# better it learns). An upgrade restarts it: systemd keeps the programs
+# attached meanwhile (the new process attaches its own before the old go).
+set -e
+case "$1" in
+  configure)
+    install -d -m 0755 /etc/speculor
+    install -d -m 0700 /var/lib/speculor
+    # A manual install (scripts/install.sh) shadows this package: its unit in
+    # /etc wins over the package's, and /usr/local/sbin comes first in PATH.
+    old=""
+    [ -e /etc/systemd/system/speculor.service ] && old="$old /etc/systemd/system/speculor.service"
+    [ -e /usr/local/sbin/speculor ] && old="$old /usr/local/sbin/speculor"
+    if [ -n "$old" ]; then
+      echo "speculor: an earlier manual install is still here:$old" >&2
+      echo "speculor: it overrides this package; remove it (what was learned and your policy stay):" >&2
+      echo "speculor:   sudo rm -f$old && sudo systemctl daemon-reload && sudo systemctl restart speculor" >&2
+    fi
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      if [ -z "$2" ]; then
+        systemctl enable speculor.service || true
+        systemctl start speculor.service || true
+      else
+        systemctl try-restart speculor.service || true
+      fi
+    fi
+    if [ -z "$2" ]; then
+      cat <<'STEPS'
+
+Speculor is installed and learning: it denies nothing until a policy exists.
+  sudo speculor status                      what it does now
+  sudo less /var/lib/speculor/learned.toml  candidates, rewritten every minute
+Let it see a reboot and the host's usual work before writing a policy
+(the guide for analysts has the next steps).
+STEPS
+      [ -e /usr/share/speculor/root.json ] || echo "Note: this build carries no trust anchor; shields cannot be imported." >&2
+    fi
+    ;;
+esac
+exit 0

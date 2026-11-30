@@ -51,7 +51,9 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   shield() { # id family fixed audit_hours
     cat > "src/$1" <<EOF
 id = "$1"
+kind = "flaw"
 title = "lab shield $1"
+threat = ["lab"]
 severity = "disclosed"
 expires = "$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -148,6 +150,112 @@ EOF
   for _ in $(seq 1 200); do grep -q 'speculor: learning only' "$w/daemon2.log" && break; sleep 0.25; done
   expect deny $nobody me/app --child-socket 30
   expect allow $nobody me/other --child-alg
+  kill -TERM "$sp"; wait "$sp"
+
+  echo "== narrow cut plus fallback, with an allow hint (the Copy Fail shape, D29)"
+  rmmod algif_aead 2>/dev/null || true
+  if grep -q '^algif_aead ' /proc/modules || grep -q '/algif_aead.ko' "/lib/modules/$(uname -r)/modules.builtin" 2>/dev/null; then
+    echo "  SKIP  algif_aead is built into this kernel: the fallback is always on here"
+  else
+    mkdir src2
+    cat > src2/lab-aead <<EOF
+id = "lab-aead"
+kind = "flaw"
+title = "lab: AEAD over AF_ALG"
+threat = ["lab"]
+severity = "exploited"
+expires = "$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
+
+[applies]
+kernel = [ { upstream = true, fixed = ["$branch.9999"] } ]
+
+[cut]
+blocked_modules = ["algif_aead"]
+
+[fallback]
+when_loaded = ["algif_aead"]
+socket_families = [38]
+
+[[allow_hint]]
+name = "app"
+euid = 65534
+exe = ["$w/me/app", "/nonexistent/app"]
+
+[rollout]
+audit_hours = 0
+EOF
+    mkdir bundle2
+    "$sign" feed --bundle bundle2 --version 1 --shields src2 --sign shields.key >/dev/null
+    "$sign" timestamp --bundle bundle2 --version 1 --sign ts.key
+    modprobe algif_aead && echo "  ok    algif_aead loaded before the shield arrives"
+    "$speculor" daemon --policy "$w/none.toml" --learned "$w/learned2.toml" --state "$w/state2.json" \
+      --control "$ctl" --canary-every 0 --shields-store "$w/store2" --trust-anchor "$w/root.1.json" \
+      > "$w/daemon3.log" 2>&1 &
+    sp=$!
+    for _ in $(seq 1 200); do grep -q 'speculor: learning only' "$w/daemon3.log" && break; sleep 0.25; done
+    # Another host's store: this bundle starts its own feed chain.
+    "$speculor" shield import bundle2 --store "$w/store2" --anchor "$w/root.1.json" --control "$ctl" > imp4.txt 2>&1
+    check "imported the AEAD shield" grep -q 'imported feed 1: 1 active (lab-aead)' imp4.txt
+    status > s4.txt; sed -n '/^shields:/,$p' s4.txt | sed 's/^/  | /'
+    check "already loaded: the fallback joins (logged)" grep -q 'algif_aead is already in the kernel, so its narrow cut cannot work here' "$w/daemon3.log"
+    check "the hint became a rule, logged with how to refuse it" grep -q 'shield lab-aead: allowing app ('"$w"'/me/app, uid 65534) for socket_create AF_ALG (38).*refuse_hints = \["lab-aead:app"\]' "$w/daemon3.log"
+    expect deny  $nobody me/other --child-alg
+    expect allow $nobody me/app --child-alg
+    sleep 0.5
+    check "the allowed line names the hint" grep -q 'ALLOW socket_create AF_ALG (38)  '"$w"'/me/app .*allowed by its hint for app' "$w/daemon3.log"
+    rmmod algif_aead
+    sleep 6
+    check "unloaded: the fallback is no longer needed" grep -q 'shield lab-aead: its fallback cut is no longer needed' "$w/daemon3.log"
+    expect allow $nobody me/other --child-alg
+    check "and the narrow cut stops it from loading again" bash -c "! modprobe algif_aead 2>/dev/null && ! grep -q '^algif_aead ' /proc/modules"
+    kill -TERM "$sp"; wait "$sp"
+  fi
+
+  echo "== a class shield brings a newer default cut to an older policy (D30)"
+  # A policy learned before net-sched was a default.
+  cat > old-policy.toml <<EOF
+[cut]
+userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "fs-host-only", "fs-cgroup", "fs-overlay"]
+EOF
+  mkdir src3 bundle3
+  cat > src3/lab-class <<EOF
+id = "lab-class"
+kind = "class"
+title = "lab: traffic control inside user namespaces"
+rationale = "lab: the risk model's net/sched evidence"
+expires = "$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
+
+[applies]
+all = true
+
+[cut]
+userns_inside = ["net-sched"]
+
+[rollout]
+audit_hours = 0
+EOF
+  "$sign" feed --bundle bundle3 --version 1 --shields src3 --sign shields.key >/dev/null
+  "$sign" timestamp --bundle bundle3 --version 1 --sign ts.key
+  "$speculor" daemon --policy "$w/old-policy.toml" --learned "$w/learned3.toml" --state "$w/state3.json" \
+    --control "$ctl" --canary-every 0 --shields-store "$w/store3" --trust-anchor "$w/root.1.json" \
+    > "$w/daemon4.log" 2>&1 &
+  sp=$!
+  for _ in $(seq 1 200); do grep -q 'speculor: enforcing' "$w/daemon4.log" && break; sleep 0.25; done
+  expect allow $nobody me/app --child-userns-tc
+  "$speculor" shield import bundle3 --store "$w/store3" --anchor "$w/root.1.json" --control "$ctl" > imp5.txt 2>&1
+  check "imported the class shield" grep -q 'imported feed 1: 1 active (lab-class)' imp5.txt
+  sleep 1
+  status > s5.txt; sed -n '/^shields:/,$p' s5.txt | sed 's/^/  | /'
+  check "a class shield, for every kernel, enforcing" grep -q 'lab-class  *enforcing .*(class shield)' s5.txt
+  check "not covered by the older policy" bash -c "! grep -q 'already covered' s5.txt"
+  expect deny $nobody me/app --child-userns-tc
+  sleep 0.5
+  check "the denial names the class shield" grep -q 'DENY .*'"$w"'/me/app .*shield lab-class (enforcing)' "$w/daemon4.log"
+  sed -i 's/"xtables", /"xtables", "net-sched", /' old-policy.toml
+  "$speculor" ctl reload --control "$ctl" >/dev/null
+  status > s6.txt
+  check "a policy with the cut: status says it adds nothing here" bash -c "grep -A2 'lab-class' s6.txt | grep -q 'already covered by this host.s policy'"
+  expect deny $nobody me/app --child-userns-tc
   kill -TERM "$sp"; wait "$sp"
 
   echo "== daemon log (shield lines)"

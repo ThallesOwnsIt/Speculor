@@ -1109,6 +1109,16 @@ impl LearnSession {
         self.learner.observations().len()
     }
 
+    /// The observations themselves.
+    pub fn observation_list(&self) -> Vec<&Observation> {
+        self.learner.observations()
+    }
+
+    /// How long learning has watched, all sessions together.
+    pub fn observed(&self) -> Duration {
+        self.session.observed()
+    }
+
     pub fn out(&self) -> &Path {
         &self.out
     }

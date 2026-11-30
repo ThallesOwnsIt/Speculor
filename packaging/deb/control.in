@@ -1,0 +1,15 @@
+Package: speculor
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Depends: @DEPENDS@, systemd
+Section: admin
+Priority: optional
+Installed-Size: @SIZE@
+Homepage: https://github.com/ThallesOwnsIt
+Description: cuts the kernel attack surface a host does not use
+ Speculor learns which kernel surfaces this host uses (socket families,
+ user namespaces and what runs inside them, module autoload, socket
+ options) and cuts the rest with BPF-LSM hooks that prove themselves.
+ Without a policy it only learns and denies nothing; signed shields add
+ cuts for surfaces the risk model points at.

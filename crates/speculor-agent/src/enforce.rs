@@ -24,14 +24,14 @@
 //! SIGUSR2 cuts creation again. A denial a person may need to undo is
 //! followed, once per program, by a hint saying how.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
-use speculor_bpf::allowlist::Resolver;
+use speculor_bpf::allowlist::{AllowSpec, Resolver, Service};
 use speculor_bpf::guard::{
     Action, AggKey, AllowRule, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, KmodClass,
     KmodMatrix, LoadPolicy, MAX_FAMILY, REASON_BLOCKED, REASON_HOSTFS, REASON_RISKY,
@@ -167,6 +167,7 @@ fn needs(cut: &Cut) -> Vec<(Hook, &'static str)> {
 struct Active {
     cut: Cut,
     kernel: Vec<KernelApproval>,
+    specs: Vec<AllowSpec>,
     resolver: Resolver,
     rules: Vec<AllowRule>,
     /// The policy file exists.
@@ -189,6 +190,7 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     let Pending {
         cut,
         kernel,
+        specs,
         mut resolver,
         present,
         settings,
@@ -197,8 +199,15 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     let mut shields = opts.shields.as_ref().map(ShieldState::new);
     if let Some(sh) = &mut shields {
         sh.load();
-        for (id, mode, why) in sh.evaluate(&settings) {
-            log.notice(&format!("speculor: shield {id}: {} ({why})", mode.label()));
+        // No learning session yet: P2 waits for the first evaluation in the
+        // loop, a few seconds later.
+        let (said, _) = sh.evaluate((!opts.observe).then_some(&cut), &settings, &|_| None);
+        for (_, line) in said {
+            log.notice(&format!("speculor: {line}"));
+        }
+        let hints = sh.hint_specs();
+        if !hints.is_empty() {
+            resolver = Resolver::new([specs.clone(), hints].concat())?;
         }
     }
     let ksyms = Ksyms::load().unwrap_or_default();
@@ -266,6 +275,7 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     let active = Active {
         cut,
         kernel,
+        specs,
         rules: res.rules,
         resolver,
         present,
@@ -564,7 +574,7 @@ impl Agent<'_> {
                 && !e.allowed
                 && let Some(sh) = &mut self.shields
             {
-                for (id, mode) in &covering {
+                for (id, mode, _) in &covering {
                     if matches!(mode, Mode::Audit | Mode::Held) {
                         sh.runtime
                             .entry(id.clone())
@@ -595,11 +605,17 @@ impl Agent<'_> {
             let mut d = decision(e, &self.ksyms, &self.users);
             d.shields = covering
                 .iter()
-                .map(|(id, mode)| format!("shield {id} ({})", mode.label()))
+                .map(|(id, mode, hint)| match hint {
+                    Some(h) => format!(
+                        "shield {id} ({}), allowed by its hint for {h}",
+                        mode.label()
+                    ),
+                    None => format!("shield {id} ({})", mode.label()),
+                })
                 .collect();
             let line = d.line();
             let mut fields = d.fields(e);
-            if let Some((id, _)) = covering.first() {
+            if let Some((id, _, _)) = covering.first() {
                 fields.push(("SPECULOR_SHIELD", id.clone()));
             }
             let priority = if e.denied {
@@ -613,10 +629,24 @@ impl Agent<'_> {
             }
             let shield_hint = covering
                 .iter()
-                .find(|(_, m)| *m == Mode::Enforce)
+                .find(|(_, m, _)| *m == Mode::Enforce)
                 .filter(|_| e.denied)
-                .map(|(id, _)| {
+                .map(|(id, _, _)| {
                     let prog = program(e);
+                    if e.hook == Hook::KernelReadFile {
+                        // A module load is the host's, not a program's: no
+                        // allow rule can let one program load it.
+                        return (
+                            format!("shield {id} module {}", e.module),
+                            format!(
+                                "speculor: hint: shield {id} blocks loading {} (asked for by {prog}). \
+                                 What needs that module will not get it; if this host relies on it, \
+                                 disable the shield here with [shields] disabled = [\"{id}\"] in the \
+                                 policy, then reload with `{}`.",
+                                e.module, self.ctl.reload
+                            ),
+                        );
+                    }
                     (
                         format!("shield {id} {prog}"),
                         format!(
@@ -687,6 +717,7 @@ impl Agent<'_> {
         let Pending {
             cut,
             kernel,
+            specs,
             mut resolver,
             present,
             settings,
@@ -701,16 +732,32 @@ impl Agent<'_> {
                 return (false, msg);
             }
         };
-        let res = resolver.resolve();
-        let mut changes = Vec::new();
+        let mut said = Vec::new();
         if let Some(sh) = &mut self.shields {
             sh.load();
-            changes = sh.evaluate(&settings);
+            let allowed = [specs.clone(), sh.hint_specs()].concat();
+            let learning_ref = self.learning.as_ref();
+            (said, _) = sh.evaluate((!self.opts.observe).then_some(&cut), &settings, &|c| {
+                history_for(learning_ref, &allowed, c)
+            });
+            let hints = sh.hint_specs();
+            if !hints.is_empty() {
+                match Resolver::new([specs.clone(), hints].concat()) {
+                    Ok(r) => resolver = r,
+                    Err(e) => self.log.warning(&format!(
+                        "warning: the shields' allow hints were refused: {e}"
+                    )),
+                }
+            }
         }
-        for (id, mode, why) in changes {
-            self.log
-                .notice(&format!("speculor: shield {id}: {} ({why})", mode.label()));
+        for (_, line) in said {
+            self.log.notice(&format!("speculor: {line}"));
         }
+        let res = resolver.resolve();
+        // Counts gathered under the old state are reported now, so the
+        // first decision under the new one is reported, not counted as a
+        // repeat of a line that meant something else (or was quiet).
+        self.repeats();
         let layers = self.shield_layers();
         if let Err(e) = apply(
             &self.g,
@@ -770,6 +817,7 @@ impl Agent<'_> {
         self.active = Active {
             cut,
             kernel,
+            specs,
             rules: res.rules,
             resolver,
             present,
@@ -871,29 +919,49 @@ impl Agent<'_> {
         let Some(sh) = &mut self.shields else {
             return;
         };
-        let changes = sh.evaluate(&self.active.settings);
+        let before = sh.hint_specs();
+        let allowed = [self.active.specs.clone(), before.clone()].concat();
+        let learning_ref = self.learning.as_ref();
+        let (said, changed) = sh.evaluate(
+            (!self.opts.observe).then_some(&self.active.cut),
+            &self.active.settings,
+            &|c| history_for(learning_ref, &allowed, c),
+        );
+        let hints = sh.hint_specs();
         if let Some(e) = sh.save() {
             self.log
                 .warning(&format!("warning: cannot record the shields' state: {e}"));
         }
-        if changes.is_empty() {
-            return;
-        }
-        for (id, mode, why) in changes {
+        for (id, line) in said {
             self.log.entry(
                 Priority::Notice,
-                &format!(
-                    "{} speculor: shield {id}: {} ({why})",
-                    names::utc(SystemTime::now()),
-                    mode.label()
-                ),
+                &format!("{} speculor: {line}", names::utc(SystemTime::now())),
                 &[
                     ("SPECULOR_EVENT", "shield".into()),
                     ("SPECULOR_SHIELD", id.clone()),
-                    ("SPECULOR_MODE", mode.label().into()),
                 ],
             );
         }
+        if !changed {
+            return;
+        }
+        if hints != before {
+            match Resolver::new([self.active.specs.clone(), hints].concat()) {
+                Ok(r) => {
+                    self.active.resolver = r;
+                    let res = self.active.resolver.resolve();
+                    warn_problems(&res.problems, &mut self.log);
+                    self.active.rules = res.rules;
+                    for dir in self.active.resolver.watch_dirs() {
+                        let _ = self.watcher.watch(&dir);
+                    }
+                }
+                Err(e) => self.log.warning(&format!(
+                    "warning: the shields' allow hints were refused: {e}"
+                )),
+            }
+        }
+        self.repeats();
         let layers = self.shield_layers();
         let learning = self.opts.learning();
         if let Err(e) = apply(
@@ -1180,6 +1248,14 @@ pub struct ShieldStatus {
     pub would_deny: u64,
     pub programs: Vec<String>,
     pub since: Option<String>,
+    /// The module that turned the fallback cut on.
+    pub fallback: Option<String>,
+    /// "class" or "flaw" (D30).
+    pub kind: &'static str,
+    /// The host's policy already cuts all of it.
+    pub covered: bool,
+    /// Programs its hints allow here.
+    pub hints: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1306,6 +1382,8 @@ fn repeat_line(now: &str, n: u64, every: Duration, first: &str) -> String {
 struct Pending {
     cut: Cut,
     kernel: Vec<KernelApproval>,
+    /// The policy's own allow rules (shields add theirs).
+    specs: Vec<AllowSpec>,
     resolver: Resolver,
     /// The policy file exists (learning only otherwise).
     present: bool,
@@ -1317,6 +1395,7 @@ fn prepare(policy_path: &Path, optional: bool) -> Result<Pending, String> {
         return Ok(Pending {
             cut: Cut::none(),
             kernel: Vec::new(),
+            specs: Vec::new(),
             resolver: Resolver::new(Vec::new())?,
             present: false,
             settings: ShieldSettings::default(),
@@ -1336,7 +1415,8 @@ fn prepare(policy_path: &Path, optional: bool) -> Result<Pending, String> {
     Ok(Pending {
         cut,
         kernel: policy.kernel,
-        resolver: Resolver::new(policy.allow)?,
+        resolver: Resolver::new(policy.allow.clone())?,
+        specs: policy.allow,
         present: true,
         settings: policy.shields,
     })
@@ -1640,6 +1720,54 @@ fn apply(
     Ok(())
 }
 
+/// Whether an allow rule covers a learned observation (same operation and
+/// identity), to tell P2's "outside the allow rules".
+fn covers_observation(s: &AllowSpec, o: &learn::Observation) -> bool {
+    s.hook == o.op.hook
+        && s.family.is_none_or(|f| o.op.family == Some(f))
+        && s.protocol.is_none_or(|p| o.op.protocol == Some(p))
+        && s.module
+            .as_deref()
+            .is_none_or(|m| o.op.module.as_deref() == Some(m))
+        && s.exe
+            .as_ref()
+            .is_none_or(|e| o.exe_path.as_ref() == Some(e))
+        && s.euid.is_none_or(|u| u == o.euid)
+        && match &s.service {
+            None => true,
+            Some(Service::Unit(u)) => o.cgroup_path.as_ref().is_some_and(|p| p.ends_with(u)),
+            Some(Service::Cgroup(c)) => o.cgroup_path.as_ref() == Some(c),
+        }
+}
+
+/// What learning saw of a cut: how long it learned and which programs
+/// outside `allowed` used it (P2).
+fn history_for(
+    learning: Option<&LearnSession>,
+    allowed: &[AllowSpec],
+    cut: &Cut,
+) -> Option<shield::History> {
+    let l = learning?;
+    let mut users: Vec<String> = l
+        .observation_list()
+        .into_iter()
+        .filter(|o| shield::uses(cut, &o.op))
+        .filter(|o| !allowed.iter().any(|s| covers_observation(s, o)))
+        .map(|o| {
+            o.exe_path.as_ref().map_or_else(
+                || format!("[{}]", o.comms.iter().next().cloned().unwrap_or_default()),
+                |p| p.display().to_string(),
+            )
+        })
+        .collect();
+    users.sort();
+    users.dedup();
+    Some(shield::History {
+        learned: l.observed(),
+        users,
+    })
+}
+
 /// A shield as the daemon holds it.
 #[derive(Debug, Clone)]
 struct Live {
@@ -1647,6 +1775,14 @@ struct Live {
     applies: Applies,
     mode: Mode,
     why: String,
+    /// The cut in force: the shield's, plus its fallback when needed.
+    cut: Cut,
+    /// The module that turned the fallback on.
+    fallback: Option<String>,
+    /// Allow rules from its hints on this host: (program, rule).
+    hints: Vec<(String, AllowSpec)>,
+    /// The host's policy already cuts all of it (D30).
+    covered: bool,
 }
 
 /// The daemon's shields: the store, what it loaded, and what each does.
@@ -1664,6 +1800,7 @@ struct ShieldState {
     /// Why the stored shields could not be read (the last good set stays).
     problem: Option<String>,
     dirty: bool,
+    modules: shield::Modules,
 }
 
 impl ShieldState {
@@ -1681,6 +1818,7 @@ impl ShieldState {
             notes: Vec::new(),
             problem: None,
             dirty: false,
+            modules: shield::Modules::read(Path::new("/")),
             store,
         }
     }
@@ -1688,6 +1826,12 @@ impl ShieldState {
     /// Reads the store again. A store that fails its check leaves the last
     /// good set in force (D25f).
     fn load(&mut self) {
+        // The anchor is read again too: a package that brings one, or an
+        // operator who installs it, needs no restart. One that vanished
+        // leaves the last one read in force.
+        if let Ok(a) = shield::load_anchor(&self.anchor_path) {
+            self.anchor = Some(a);
+        }
         let Some(anchor) = &self.anchor else {
             return;
         };
@@ -1697,10 +1841,14 @@ impl ShieldState {
                     .shields
                     .into_iter()
                     .map(|stored| Live {
-                        applies: shield::applies(&stored.shield.kernel, &self.facts),
+                        applies: stored.shield.applies_to(&self.facts),
+                        cut: stored.shield.cut.clone(),
                         stored,
                         mode: Mode::Off,
                         why: String::new(),
+                        fallback: None,
+                        hints: Vec::new(),
+                        covered: false,
                     })
                     .collect();
                 for l in &mut self.live {
@@ -1728,15 +1876,43 @@ impl ShieldState {
         }
     }
 
-    /// What each shield does now; returns the changes, to report.
-    fn evaluate(&mut self, settings: &ShieldSettings) -> Vec<(String, Mode, String)> {
+    /// What each shield does now: its cut in force (the fallback joins when
+    /// a module that defeats the narrow cut is in the kernel), its mode, and
+    /// the allow rules its hints make here. Returns what changed, to report,
+    /// and whether the guard must be written again.
+    /// `policy`: the policy's cut when it denies (not observing), to say
+    /// which shields it already covers.
+    fn evaluate(
+        &mut self,
+        policy: Option<&Cut>,
+        settings: &ShieldSettings,
+        history: &dyn Fn(&Cut) -> Option<shield::History>,
+    ) -> (Vec<(String, String)>, bool) {
         let now = speculor_shield::time::now();
-        let mut changes = Vec::new();
+        let root = Path::new("/");
+        let mut said = Vec::new();
+        let mut changed = false;
         for l in &mut self.live {
             let id = l.stored.shield.id.clone();
+            let (cut, fallback) = shield::cut_in_force(&l.stored.shield, &self.modules, root);
+            if fallback != l.fallback {
+                said.push((
+                    id.clone(),
+                    match &fallback {
+                        Some(m) => format!(
+                            "shield {id}: {m} is already in the kernel, so its narrow cut cannot \
+                             work here; its fallback cut joins it"
+                        ),
+                        None => format!("shield {id}: its fallback cut is no longer needed"),
+                    },
+                ));
+                changed = true;
+            }
             let rt = self.runtime.entry(id.clone()).or_default();
             let before = rt.first_active;
-            let (mode, why) = shield::evaluate(&l.stored.shield, &l.applies, settings, rt, now);
+            let h = history(&cut);
+            let (mode, why) =
+                shield::evaluate(&l.stored.shield, &l.applies, settings, h.as_ref(), rt, now);
             if rt.first_active != before {
                 self.dirty = true;
             }
@@ -1744,32 +1920,84 @@ impl ShieldState {
                 rt.mode = Some(mode);
                 rt.since = Some(now);
                 self.dirty = true;
-                changes.push((id, mode, why.clone()));
+                said.push((id.clone(), format!("shield {id}: {} ({why})", mode.label())));
+                changed = true;
             }
+            let hints = if mode == Mode::Off {
+                Vec::new()
+            } else {
+                shield::hint_rules(&l.stored.shield, &cut, settings, root)
+            };
+            for (name, spec) in hints.iter().filter(|h| !l.hints.contains(h)) {
+                said.push((
+                    id.clone(),
+                    format!(
+                        "shield {id}: allowing {name} ({}{}) for {}, as the shield's allow hint \
+                         says; to refuse it: [shields] refuse_hints = [\"{id}:{name}\"]",
+                        spec.exe
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        match (&spec.service, spec.euid) {
+                            (Some(Service::Unit(u)), _) => format!(", {u}"),
+                            (_, Some(uid)) => format!(", uid {uid}"),
+                            _ => String::new(),
+                        },
+                        Operation::of_spec(spec).describe()
+                    ),
+                ));
+            }
+            if hints != l.hints {
+                changed = true;
+            }
+            l.covered = mode != Mode::Off && policy.is_some_and(|p| shield::covered_by(p, &cut));
             l.mode = mode;
             l.why = why;
+            l.cut = cut;
+            l.fallback = fallback;
+            l.hints = hints;
         }
-        changes
+        (said, changed)
+    }
+
+    /// The allow rules every shield in force makes from its hints.
+    fn hint_specs(&self) -> Vec<AllowSpec> {
+        self.live
+            .iter()
+            .flat_map(|l| l.hints.iter().map(|(_, s)| s.clone()))
+            .collect()
     }
 
     fn layers(&self, observe: bool) -> Vec<(Cut, Action)> {
         self.live
             .iter()
             .filter_map(|l| match l.mode {
-                Mode::Audit | Mode::Held => Some((l.stored.shield.cut.clone(), Action::Audit)),
-                Mode::Enforce if observe => Some((l.stored.shield.cut.clone(), Action::Audit)),
-                Mode::Enforce => Some((l.stored.shield.cut.clone(), Action::Deny)),
+                Mode::Audit | Mode::Held => Some((l.cut.clone(), Action::Audit)),
+                Mode::Enforce if observe => Some((l.cut.clone(), Action::Audit)),
+                Mode::Enforce => Some((l.cut.clone(), Action::Deny)),
                 Mode::Off => None,
             })
             .collect()
     }
 
-    /// The shields in force whose cut covers `e`'s operation.
-    fn covering(&self, e: &GuardEvent) -> Vec<(String, Mode)> {
+    /// The shields in force whose cut covers `e`'s operation, and the hint
+    /// that let it through, if one did.
+    fn covering(&self, e: &GuardEvent) -> Vec<(String, Mode, Option<String>)> {
         self.live
             .iter()
-            .filter(|l| l.mode != Mode::Off && cut_covers(&l.stored.shield.cut, false, e))
-            .map(|l| (l.stored.shield.id.clone(), l.mode))
+            .filter(|l| l.mode != Mode::Off && cut_covers(&l.cut, false, e))
+            .map(|l| {
+                let hint = e
+                    .allowed
+                    .then(|| {
+                        l.hints
+                            .iter()
+                            .find(|(_, s)| s.exe.is_some() && s.exe == e.exe_path)
+                            .map(|(n, _)| n.clone())
+                    })
+                    .flatten();
+                (l.stored.shield.id.clone(), l.mode, hint)
+            })
             .collect()
     }
 
@@ -1810,6 +2038,27 @@ impl ShieldState {
                             .map(|r| r.programs.iter().cloned().collect())
                             .unwrap_or_default(),
                         since: rt.and_then(|r| r.since).map(speculor_shield::time::format),
+                        fallback: l.fallback.clone(),
+                        kind: match l.stored.shield.kind {
+                            shield::Kind::Class => "class",
+                            shield::Kind::Flaw => "flaw",
+                        },
+                        covered: l.covered,
+                        hints: l
+                            .hints
+                            .iter()
+                            .map(|(n, s)| {
+                                format!(
+                                    "{n} ({})",
+                                    s.exe
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default()
+                                )
+                            })
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect(),
                     }
                 })
                 .collect(),

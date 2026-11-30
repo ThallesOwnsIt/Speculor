@@ -67,6 +67,8 @@ struct ShieldsEntry {
     disabled: Vec<String>,
     #[serde(default)]
     enforce: Vec<String>,
+    #[serde(default)]
+    refuse_hints: Vec<String>,
 }
 
 /// A shield's `[cut]`: the policy's vocabulary minus what is a host's own
@@ -557,6 +559,9 @@ pub struct ShieldSettings {
     /// Shields enforced here even if they would deny something (after the
     /// operator reviewed what).
     pub enforce: Vec<String>,
+    /// Allow hints not to turn into rules here: `"<shield>:<program>"`, or
+    /// `"<shield>:*"` for all of a shield's.
+    pub refuse_hints: Vec<String>,
 }
 
 fn shield_settings(e: Option<ShieldsEntry>) -> Result<ShieldSettings, String> {
@@ -575,10 +580,16 @@ fn shield_settings(e: Option<ShieldsEntry>) -> Result<ShieldSettings, String> {
     if let Some(id) = e.disabled.iter().find(|id| e.enforce.contains(id)) {
         return Err(format!("shields: {id} is both disabled and enforced"));
     }
+    if let Some(bad) = e.refuse_hints.iter().find(|h| !h.contains(':')) {
+        return Err(format!(
+            "shields: refuse_hints takes \"<shield>:<program>\" or \"<shield>:*\", not {bad:?}"
+        ));
+    }
     Ok(ShieldSettings {
         audit_only,
         disabled: e.disabled,
         enforce: e.enforce,
+        refuse_hints: e.refuse_hints,
     })
 }
 

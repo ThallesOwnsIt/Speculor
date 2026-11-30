@@ -1,0 +1,13 @@
+#!/bin/sh
+# Purge removes what was learned, the shields and the policy; plain removal
+# keeps them.
+set -e
+case "$1" in
+  purge)
+    rm -rf /var/lib/speculor /etc/speculor
+    ;;
+esac
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+exit 0
