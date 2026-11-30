@@ -491,7 +491,9 @@ struct {
 	__type(value, struct load_cfg);
 } load_cfg SEC(".maps");
 
-/* Modules blocked by active shields, by module name ('_' for '-'). */
+/* Modules blocked by active shields, by module name ('_' for '-'), each
+ * with its action: a shield in audit and one enforced can block different
+ * modules. load_cfg.blocked holds the strongest, for the early exit. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 256);
@@ -1713,6 +1715,7 @@ static __always_inline int guard_modload(struct file *file, int id, __u8 tier)
 	__u64 fileptr = 0;
 	__u32 zero = 0;
 	__u8 reason = 0, action = GA_NONE;
+	__u8 *blocked;
 
 	if (!module_read(id))
 		return 0;
@@ -1735,10 +1738,11 @@ static __always_inline int guard_modload(struct file *file, int id, __u8 tier)
 	if (!(e->path_flags & PATH_COMPLETE) || !(e->path_flags & PATH_MODULE_TREE) ||
 	    (e->path_flags & (PATH_UNTRUSTED_FILE | PATH_UNTRUSTED_DIR)))
 		reason |= GR_UNTRUSTED;
-	if (bpf_map_lookup_elem(&blocked_modules, e->name))
+	blocked = bpf_map_lookup_elem(&blocked_modules, e->name);
+	if (blocked && *blocked != GA_NONE) {
 		reason |= GR_BLOCKED;
-	if (reason & GR_BLOCKED)
-		action = cfg->blocked;
+		action = *blocked;
+	}
 	if ((reason & GR_UNTRUSTED) && (action != GA_DENY))
 		action = cfg->integrity;
 	/* Trusted, unblocked loads are recorded only while auditing. */

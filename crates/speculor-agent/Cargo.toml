@@ -11,6 +11,7 @@ name = "speculor"
 path = "src/main.rs"
 
 [dependencies]
+speculor-shield = { path = "../speculor-shield" }
 speculor-bpf = { path = "../speculor-bpf" }
 clap.workspace = true
 flate2.workspace = true

@@ -484,7 +484,7 @@ fn modload_checks(guard: &mut Guard, c: &mut Checks) {
         return;
     };
     let _ = guard.set_load_policy(&gate(Action::Deny, Action::Deny));
-    let _ = guard.set_blocked_modules(&[module.as_str()]);
+    let _ = guard.set_blocked_modules(&[(module.as_str(), Action::Deny)]);
     let loaded = modprobe(&module);
     let events = decisions(guard, Hook::KernelReadFile);
     if events.is_empty() && loaded {

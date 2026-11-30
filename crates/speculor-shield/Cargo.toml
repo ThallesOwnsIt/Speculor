@@ -1,0 +1,26 @@
+[package]
+name = "speculor-shield"
+description = "Shields (M3): the signed feed of D25 (root, shields and timestamp roles), its verification, and the publisher's signing tool."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "speculor-sign"
+path = "src/bin/speculor-sign.rs"
+
+[lints]
+workspace = true

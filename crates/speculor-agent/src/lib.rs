@@ -11,3 +11,4 @@ pub mod learn;
 pub mod policy;
 pub mod posture;
 pub mod sdnotify;
+pub mod shield;

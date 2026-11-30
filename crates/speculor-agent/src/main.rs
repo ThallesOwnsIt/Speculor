@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use speculor_agent::posture::{self, render, sysroot::SysRoot};
-use speculor_agent::{control, enforce, journal, learn, policy};
+use speculor_agent::{control, enforce, journal, learn, policy, shield};
 use speculor_bpf::allowlist::{Resolver, Service};
 use speculor_bpf::guard::{Hook, Tier};
 
@@ -97,6 +97,12 @@ enum Command {
         /// `text` (journal entries with fields under systemd) or `json`.
         #[arg(long, default_value = "text")]
         log_format: String,
+        /// Where imported shields are kept.
+        #[arg(long, default_value = shield::DEFAULT_STORE)]
+        shields_store: PathBuf,
+        /// The root of trust shields are checked against.
+        #[arg(long, default_value = shield::DEFAULT_ANCHOR)]
+        trust_anchor: PathBuf,
         /// Stop after this many seconds (labs).
         #[arg(long, hide = true)]
         duration: Option<u64>,
@@ -120,10 +126,32 @@ enum Command {
         #[arg(long, default_value = control::DEFAULT_SOCKET)]
         control: PathBuf,
     },
+    /// Shields: import a signed bundle (checked against the root of trust,
+    /// never older than what was accepted), which the daemon then applies.
+    Shield {
+        #[command(subcommand)]
+        action: ShieldCommand,
+    },
     /// Work with allow-rule policy files.
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShieldCommand {
+    /// Verify a bundle and make it this host's shields; the running daemon
+    /// reloads. Needs root.
+    Import {
+        /// The bundle directory (timestamp.json, feed.json, shields/...).
+        bundle: PathBuf,
+        #[arg(long, default_value = shield::DEFAULT_STORE)]
+        store: PathBuf,
+        #[arg(long, default_value = shield::DEFAULT_ANCHOR)]
+        anchor: PathBuf,
+        #[arg(long, default_value = control::DEFAULT_SOCKET)]
+        control: PathBuf,
     },
 }
 
@@ -220,6 +248,8 @@ fn main() -> ExitCode {
             control,
             canary_every,
             log_format,
+            shields_store,
+            trust_anchor,
             duration,
         } => {
             let log = match log_format.as_str() {
@@ -241,9 +271,22 @@ fn main() -> ExitCode {
                 canary_every: (canary_every > 0).then(|| Duration::from_secs(canary_every)),
                 log,
                 policy_optional: true,
+                shields: Some(enforce::ShieldOpts {
+                    store: shields_store,
+                    anchor: trust_anchor,
+                }),
             };
             run_agent(&policy, opts)
         }
+        Command::Shield {
+            action:
+                ShieldCommand::Import {
+                    bundle,
+                    store,
+                    anchor,
+                    control,
+                },
+        } => shield_import(&bundle, &store, &anchor, &control),
         Command::Status { json, control } => match control::request(&control, "status") {
             Ok(reply) if json => write_stdout(&reply),
             Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply) {
@@ -324,6 +367,48 @@ fn run_agent(policy: &Path, opts: enforce::Options) -> ExitCode {
     }
 }
 
+fn shield_import(bundle: &Path, store: &Path, anchor: &Path, control: &Path) -> ExitCode {
+    let anchor = match shield::load_anchor(anchor) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!(
+                "speculor: no root of trust ({e}); this build has none yet (the key ceremony is \
+                 pending), or pass --anchor"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let store = shield::Store::new(store);
+    match store.import(&anchor, bundle, speculor_shield::time::now()) {
+        Ok(i) => {
+            println!(
+                "speculor: imported feed {}: {} active ({}), {} withdrawn{}",
+                i.feed_version,
+                i.active.len(),
+                i.active.join(", "),
+                i.withdrawn.len(),
+                if i.withdrawn.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", i.withdrawn.join(", "))
+                }
+            );
+            for n in &i.notes {
+                println!("speculor: note: {n}");
+            }
+            match control::request(control, "reload") {
+                Ok(_) => println!("speculor: the daemon reloaded and applies them"),
+                Err(e) => println!("speculor: not applied yet: {e}"),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("speculor: bundle refused, nothing changed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// `speculor status` for people.
 fn status_text(v: &serde_json::Value) -> String {
     let s = |k: &str| v[k].as_str().unwrap_or("?").to_string();
@@ -380,6 +465,29 @@ fn status_text(v: &serde_json::Value) -> String {
             );
         }
         None => out += "learning: off\n",
+    }
+    if let Some(sh) = v["shields"].as_object() {
+        out += &format!(
+            "shields: feed {} · trust anchor {}\n",
+            sh["feed_version"],
+            sh["trust_anchor"].as_str().unwrap_or("?")
+        );
+        for s in sh["shields"].as_array().into_iter().flatten() {
+            out += &format!(
+                "  {:<18} {:<14} {}\n                     {}\n",
+                s["id"].as_str().unwrap_or("?"),
+                s["mode"].as_str().unwrap_or("?"),
+                s["title"].as_str().unwrap_or("?"),
+                s["why"].as_str().unwrap_or("")
+            );
+        }
+        for w in sh["withdrawn"].as_array().into_iter().flatten() {
+            out += &format!(
+                "  {:<18} withdrawn      {}\n",
+                w[0].as_str().unwrap_or("?"),
+                w[1].as_str().unwrap_or("")
+            );
+        }
     }
     let degraded: Vec<&str> = v["degraded"]
         .as_array()

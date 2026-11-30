@@ -55,6 +55,36 @@ struct PolicyFile {
     cut: Option<CutEntry>,
     #[serde(default)]
     kernel: Vec<KernelEntry>,
+    shields: Option<ShieldsEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShieldsEntry {
+    /// "auto" (the default) or "audit".
+    mode: Option<String>,
+    #[serde(default)]
+    disabled: Vec<String>,
+    #[serde(default)]
+    enforce: Vec<String>,
+}
+
+/// A shield's `[cut]`: the policy's vocabulary minus what is a host's own
+/// hardening (the autoload matrix, module integrity, the executor gate),
+/// and socket families only by number (ADR 0010).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShieldCutEntry {
+    #[serde(default)]
+    socket_families: Vec<u32>,
+    #[serde(default)]
+    userns: bool,
+    #[serde(default)]
+    userns_inside: Vec<String>,
+    #[serde(default)]
+    socket_options: Vec<String>,
+    #[serde(default)]
+    blocked_modules: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -513,6 +543,62 @@ pub struct Policy {
     pub allow: Vec<AllowSpec>,
     pub cut: Option<Cut>,
     pub kernel: Vec<KernelApproval>,
+    pub shields: ShieldSettings,
+}
+
+/// What the operator decides about shields on this host (`[shields]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShieldSettings {
+    /// Shields never enforce by themselves: they stay in audit until listed
+    /// in `enforce`.
+    pub audit_only: bool,
+    /// Shields never applied here, whatever the feed says.
+    pub disabled: Vec<String>,
+    /// Shields enforced here even if they would deny something (after the
+    /// operator reviewed what).
+    pub enforce: Vec<String>,
+}
+
+fn shield_settings(e: Option<ShieldsEntry>) -> Result<ShieldSettings, String> {
+    let Some(e) = e else {
+        return Ok(ShieldSettings::default());
+    };
+    let audit_only = match e.mode.as_deref() {
+        None | Some("auto") => false,
+        Some("audit") => true,
+        Some(m) => {
+            return Err(format!(
+                "shields: mode must be \"auto\" or \"audit\", not {m:?}"
+            ));
+        }
+    };
+    if let Some(id) = e.disabled.iter().find(|id| e.enforce.contains(id)) {
+        return Err(format!("shields: {id} is both disabled and enforced"));
+    }
+    Ok(ShieldSettings {
+        audit_only,
+        disabled: e.disabled,
+        enforce: e.enforce,
+    })
+}
+
+/// A shield's `[cut]` table, checked (ADR 0010: the policy's vocabulary,
+/// nothing more).
+pub fn parse_shield_cut(table: toml::Table) -> Result<Cut, String> {
+    let c: ShieldCutEntry = toml::Value::Table(table)
+        .try_into()
+        .map_err(|e| format!("cut: {e}"))?;
+    cut_from(CutEntry {
+        socket_families: Some(FamiliesEntry::List(c.socket_families)),
+        userns: c.userns,
+        userns_inside: c.userns_inside,
+        socket_options: c.socket_options,
+        module_autoload: false,
+        risky_modules: Vec::new(),
+        blocked_modules: c.blocked_modules,
+        module_integrity: false,
+        executor: false,
+    })
 }
 
 fn check_module_pattern(p: &str, what: &str) -> Result<(), String> {
@@ -526,72 +612,73 @@ fn check_module_pattern(p: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A `[cut]` table, checked.
+fn cut_from(c: CutEntry) -> Result<Cut, String> {
+    let socket_families = match c.socket_families {
+        None => Families::None,
+        Some(FamiliesEntry::Named(n)) if n == "rare" => Families::Rare,
+        Some(FamiliesEntry::Named(n)) if n == "none" => Families::None,
+        Some(FamiliesEntry::Named(n)) => {
+            return Err(format!(
+                "cut: socket_families must be \"rare\", \"none\" or a list, not {n:?}"
+            ));
+        }
+        Some(FamiliesEntry::List(l)) => {
+            if let Some(f) = l.iter().find(|f| **f >= MAX_FAMILY) {
+                return Err(format!("cut: socket family {f} is out of range"));
+            }
+            Families::List(l)
+        }
+    };
+    for p in &c.risky_modules {
+        check_module_pattern(p, "cut.risky_modules")?;
+    }
+    for p in &c.blocked_modules {
+        if p.ends_with('*') {
+            return Err(format!(
+                "cut.blocked_modules: {p:?}: blocks take exact names"
+            ));
+        }
+        check_module_pattern(p, "cut.blocked_modules")?;
+    }
+    let mut userns_inside = Vec::new();
+    for s in &c.userns_inside {
+        let op = UsernsOp::parse(s)?;
+        if !userns_inside.contains(&op) {
+            userns_inside.push(op);
+        }
+    }
+    if userns_inside.len() > USERNS_INSIDE_MAX {
+        return Err(format!(
+            "cut.userns_inside: more than {USERNS_INSIDE_MAX} operations"
+        ));
+    }
+    let mut socket_options = Vec::new();
+    for s in &c.socket_options {
+        let o = SocketOption::parse(s)?;
+        if !socket_options.contains(&o) {
+            socket_options.push(o);
+        }
+    }
+    Ok(Cut {
+        socket_families,
+        userns: c.userns,
+        userns_inside,
+        socket_options,
+        module_autoload: c.module_autoload,
+        risky_modules: c.risky_modules,
+        blocked_modules: c.blocked_modules,
+        module_integrity: c.module_integrity,
+        executor: c.executor,
+    })
+}
+
 /// Parses and validates a whole policy.
 pub fn parse_policy(text: &str) -> Result<Policy, String> {
     let file: PolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let allow = allow_specs(file.allow)?;
-    let cut = match file.cut {
-        None => None,
-        Some(c) => {
-            let socket_families = match c.socket_families {
-                None => Families::None,
-                Some(FamiliesEntry::Named(n)) if n == "rare" => Families::Rare,
-                Some(FamiliesEntry::Named(n)) if n == "none" => Families::None,
-                Some(FamiliesEntry::Named(n)) => {
-                    return Err(format!(
-                        "cut: socket_families must be \"rare\", \"none\" or a list, not {n:?}"
-                    ));
-                }
-                Some(FamiliesEntry::List(l)) => {
-                    if let Some(f) = l.iter().find(|f| **f >= MAX_FAMILY) {
-                        return Err(format!("cut: socket family {f} is out of range"));
-                    }
-                    Families::List(l)
-                }
-            };
-            for p in &c.risky_modules {
-                check_module_pattern(p, "cut.risky_modules")?;
-            }
-            for p in &c.blocked_modules {
-                if p.ends_with('*') {
-                    return Err(format!(
-                        "cut.blocked_modules: {p:?}: blocks take exact names"
-                    ));
-                }
-                check_module_pattern(p, "cut.blocked_modules")?;
-            }
-            let mut userns_inside = Vec::new();
-            for s in &c.userns_inside {
-                let op = UsernsOp::parse(s)?;
-                if !userns_inside.contains(&op) {
-                    userns_inside.push(op);
-                }
-            }
-            if userns_inside.len() > USERNS_INSIDE_MAX {
-                return Err(format!(
-                    "cut.userns_inside: more than {USERNS_INSIDE_MAX} operations"
-                ));
-            }
-            let mut socket_options = Vec::new();
-            for s in &c.socket_options {
-                let o = SocketOption::parse(s)?;
-                if !socket_options.contains(&o) {
-                    socket_options.push(o);
-                }
-            }
-            Some(Cut {
-                socket_families,
-                userns: c.userns,
-                userns_inside,
-                socket_options,
-                module_autoload: c.module_autoload,
-                risky_modules: c.risky_modules,
-                blocked_modules: c.blocked_modules,
-                module_integrity: c.module_integrity,
-                executor: c.executor,
-            })
-        }
-    };
+    let cut = file.cut.map(cut_from).transpose()?;
+    let shields = shield_settings(file.shields)?;
     let kernel = file
         .kernel
         .into_iter()
@@ -609,7 +696,12 @@ pub fn parse_policy(text: &str) -> Result<Policy, String> {
             })
         })
         .collect::<Result<_, String>>()?;
-    Ok(Policy { allow, cut, kernel })
+    Ok(Policy {
+        allow,
+        cut,
+        kernel,
+        shields,
+    })
 }
 
 pub fn load_policy(path: &Path) -> Result<Policy, String> {

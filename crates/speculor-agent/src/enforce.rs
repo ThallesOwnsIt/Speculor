@@ -24,7 +24,7 @@
 //! SIGUSR2 cuts creation again. A denial a person may need to undo is
 //! followed, once per program, by a hint saying how.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,7 +43,8 @@ use speculor_bpf::watch::Watcher;
 use crate::control::{self, Listener};
 use crate::journal::{self, Log, Priority};
 use crate::learn::{self, HANDOFF_FUNCTIONS, LearnSession, Operation, names, stop};
-use crate::policy::{self, Cut, KernelApproval, UsernsOp};
+use crate::policy::{self, Cut, KernelApproval, ShieldSettings, UsernsOp};
+use crate::shield::{self, Applies, KernelFacts, Mode, Runtime, Store, Stored};
 
 /// How often rules are re-resolved without a directory change, so that
 /// old executable keys are dropped once no process runs them.
@@ -76,6 +77,16 @@ pub struct Options {
     /// A missing policy file, or one without `[cut]`, means learning only
     /// (the daemon) instead of an error.
     pub policy_optional: bool,
+    /// Apply the shields imported into this store (the daemon).
+    pub shields: Option<ShieldOpts>,
+}
+
+/// Where the daemon finds shields and the root of trust that vouches for
+/// them.
+#[derive(Debug, Clone)]
+pub struct ShieldOpts {
+    pub store: PathBuf,
+    pub anchor: PathBuf,
 }
 
 /// Where background learning writes.
@@ -161,6 +172,7 @@ struct Active {
     /// The policy file exists.
     present: bool,
     loaded: SystemTime,
+    settings: ShieldSettings,
 }
 
 pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Summary, String> {
@@ -179,8 +191,16 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
         kernel,
         mut resolver,
         present,
+        settings,
     } = prepare(policy_path, opts.policy_optional)?;
     let mut log = Log::new(out, opts.log);
+    let mut shields = opts.shields.as_ref().map(ShieldState::new);
+    if let Some(sh) = &mut shields {
+        sh.load();
+        for (id, mode, why) in sh.evaluate(&settings) {
+            log.notice(&format!("speculor: shield {id}: {} ({why})", mode.label()));
+        }
+    }
     let ksyms = Ksyms::load().unwrap_or_default();
     let watcher = Watcher::new().map_err(|e| format!("cannot watch directories: {e}"))?;
 
@@ -224,13 +244,18 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
     };
     let res = resolver.resolve();
     warn_unenforceable(&cut, &working, &mut log);
+    let layers = shields
+        .as_ref()
+        .map(|s| s.layers(opts.observe))
+        .unwrap_or_default();
     apply(
         &g,
         &cut,
+        act,
+        &layers,
         &kernel,
         &res.rules,
         &ksyms,
-        act,
         opts.learning(),
         &mut log,
     )?;
@@ -245,6 +270,7 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
         resolver,
         present,
         loaded: SystemTime::now(),
+        settings,
     };
     g.set_aggregation(true)
         .map_err(|e| format!("cannot enable aggregation: {e}"))?;
@@ -302,6 +328,8 @@ pub fn run(policy_path: &Path, opts: Options, out: &mut dyn Write) -> Result<Sum
         me: std::process::id(),
         next_refresh: Instant::now() + REFRESH_EVERY,
         retry_until: None,
+        shields,
+        next_shields: Instant::now() + SHIELDS_EVERY,
         opts,
     };
     agent.announce();
@@ -366,7 +394,12 @@ struct Agent<'a> {
     me: u32,
     next_refresh: Instant,
     retry_until: Option<Instant>,
+    shields: Option<ShieldState>,
+    next_shields: Instant,
 }
+
+/// How often shields are evaluated again (an audit time ending, an expiry).
+const SHIELDS_EVERY: Duration = Duration::from_secs(5);
 
 impl Agent<'_> {
     /// "learning only", "observing" or "enforcing".
@@ -457,6 +490,10 @@ impl Agent<'_> {
             }
             let canary_now = self.serve_control();
             self.refresh()?;
+            if Instant::now() >= self.next_shields {
+                self.shield_tick();
+                self.next_shields = Instant::now() + SHIELDS_EVERY;
+            }
             if let Some(l) = &mut self.learning
                 && l.due()
                 && let Err(e) = l.snapshot(self.g.dropped().unwrap_or(0))
@@ -507,9 +544,42 @@ impl Agent<'_> {
             {
                 l.record(e);
             }
-            // While learning, what the policy does not cut is audited only to
-            // be seen: not a decision to report.
-            if self.learning.is_some() && !cut_covers(&self.active.cut, self.relaxed, e) {
+            // The load and executor gates report every module load and
+            // usermode-helper exec; one they let through with nothing against
+            // it (a root-owned modprobe) is not a decision.
+            if passed_gate(e) {
+                if let Some(k) = e.agg_key() {
+                    self.quiet.insert(k);
+                }
+                continue;
+            }
+            let covering = self
+                .shields
+                .as_ref()
+                .map(|s| s.covering(e))
+                .unwrap_or_default();
+            // A shield in audit would have denied this: it counts against
+            // its enforcing by itself.
+            if !e.denied
+                && !e.allowed
+                && let Some(sh) = &mut self.shields
+            {
+                for (id, mode) in &covering {
+                    if matches!(mode, Mode::Audit | Mode::Held) {
+                        sh.runtime
+                            .entry(id.clone())
+                            .or_default()
+                            .record_would_deny(program(e));
+                        sh.dirty = true;
+                    }
+                }
+            }
+            // While learning, what neither the policy nor a shield cuts is
+            // audited only to be seen: not a decision to report.
+            if self.learning.is_some()
+                && covering.is_empty()
+                && !cut_covers(&self.active.cut, self.relaxed, e)
+            {
                 if let Some(k) = e.agg_key() {
                     self.quiet.insert(k);
                 }
@@ -522,9 +592,16 @@ impl Agent<'_> {
             } else {
                 self.summary.audited += 1;
             }
-            let d = decision(e, &self.ksyms, &self.users);
+            let mut d = decision(e, &self.ksyms, &self.users);
+            d.shields = covering
+                .iter()
+                .map(|(id, mode)| format!("shield {id} ({})", mode.label()))
+                .collect();
             let line = d.line();
-            let fields = d.fields(e);
+            let mut fields = d.fields(e);
+            if let Some((id, _)) = covering.first() {
+                fields.push(("SPECULOR_SHIELD", id.clone()));
+            }
             let priority = if e.denied {
                 Priority::Warning
             } else {
@@ -534,7 +611,24 @@ impl Agent<'_> {
             if let Some(k) = e.agg_key() {
                 self.first.insert(k, (line, fields));
             }
-            if let Some((key, text)) = hint(e, &self.ctl)
+            let shield_hint = covering
+                .iter()
+                .find(|(_, m)| *m == Mode::Enforce)
+                .filter(|_| e.denied)
+                .map(|(id, _)| {
+                    let prog = program(e);
+                    (
+                        format!("shield {id} {prog}"),
+                        format!(
+                            "speculor: hint: {prog} was denied by shield {id}. If this host relies on \
+                             it, allow the program (speculor learn proposes the rule) or disable the \
+                             shield here with [shields] disabled = [\"{id}\"] in the policy, then \
+                             reload with `{}`.",
+                            self.ctl.reload
+                        ),
+                    )
+                });
+            if let Some((key, text)) = shield_hint.or_else(|| hint(e, &self.ctl))
                 && self.hinted.len() < MAX_HINTS
                 && self.hinted.insert(key)
             {
@@ -595,6 +689,7 @@ impl Agent<'_> {
             kernel,
             mut resolver,
             present,
+            settings,
         } = match prepare(&self.policy_path, self.opts.policy_optional) {
             Ok(p) => p,
             Err(e) => {
@@ -607,13 +702,24 @@ impl Agent<'_> {
             }
         };
         let res = resolver.resolve();
+        let mut changes = Vec::new();
+        if let Some(sh) = &mut self.shields {
+            sh.load();
+            changes = sh.evaluate(&settings);
+        }
+        for (id, mode, why) in changes {
+            self.log
+                .notice(&format!("speculor: shield {id}: {} ({why})", mode.label()));
+        }
+        let layers = self.shield_layers();
         if let Err(e) = apply(
             &self.g,
             &cut,
+            self.act,
+            &layers,
             &kernel,
             &res.rules,
             &self.ksyms,
-            self.act,
             learning,
             &mut self.log,
         ) {
@@ -625,10 +731,11 @@ impl Agent<'_> {
             if let Err(e) = apply(
                 &self.g,
                 &self.active.cut,
+                self.act,
+                &layers,
                 &self.active.kernel,
                 &self.active.rules,
                 &self.ksyms,
-                self.act,
                 learning,
                 &mut self.log,
             ) {
@@ -667,6 +774,7 @@ impl Agent<'_> {
             resolver,
             present,
             loaded: SystemTime::now(),
+            settings,
         };
         self.relaxed = false;
         for dir in self.active.resolver.watch_dirs() {
@@ -748,6 +856,68 @@ impl Agent<'_> {
             ],
         );
         (ok, msg)
+    }
+
+    fn shield_layers(&self) -> Vec<(Cut, Action)> {
+        self.shields
+            .as_ref()
+            .map(|s| s.layers(self.opts.observe))
+            .unwrap_or_default()
+    }
+
+    /// Evaluates the shields again; when one changes what it does (its
+    /// audit time is over, it expired), the guard is written again.
+    fn shield_tick(&mut self) {
+        let Some(sh) = &mut self.shields else {
+            return;
+        };
+        let changes = sh.evaluate(&self.active.settings);
+        if let Some(e) = sh.save() {
+            self.log
+                .warning(&format!("warning: cannot record the shields' state: {e}"));
+        }
+        if changes.is_empty() {
+            return;
+        }
+        for (id, mode, why) in changes {
+            self.log.entry(
+                Priority::Notice,
+                &format!(
+                    "{} speculor: shield {id}: {} ({why})",
+                    names::utc(SystemTime::now()),
+                    mode.label()
+                ),
+                &[
+                    ("SPECULOR_EVENT", "shield".into()),
+                    ("SPECULOR_SHIELD", id.clone()),
+                    ("SPECULOR_MODE", mode.label().into()),
+                ],
+            );
+        }
+        let layers = self.shield_layers();
+        let learning = self.opts.learning();
+        if let Err(e) = apply(
+            &self.g,
+            &self.active.cut,
+            self.act,
+            &layers,
+            &self.active.kernel,
+            &self.active.rules,
+            &self.ksyms,
+            learning,
+            &mut self.log,
+        ) {
+            self.log
+                .warning(&format!("warning: cannot apply the shields: {e}"));
+        }
+        if self.relaxed {
+            let open = if learning {
+                Action::Audit
+            } else {
+                Action::None
+            };
+            let _ = self.g.set_userns(open);
+        }
     }
 
     /// Keeps allow rules current: after a watched directory changes (a
@@ -953,7 +1123,19 @@ impl Agent<'_> {
                 observations: l.observations(),
                 last_snapshot: l.last_snapshot().map(names::utc),
             }),
-            degraded: self.degraded.clone(),
+            degraded: {
+                let mut d = self.degraded.clone();
+                if let Some(sh) = &self.shields {
+                    d.extend(sh.problem.clone());
+                    d.extend(sh.notes.iter().filter(|n| n.starts_with("stale")).map(|n| {
+                        format!(
+                            "shield feed {n}: the shields in force stay, no new ones are accepted"
+                        )
+                    }));
+                }
+                d
+            },
+            shields: self.shields.as_ref().map(ShieldState::status),
         }
     }
 }
@@ -975,6 +1157,29 @@ pub struct Status {
     pub held_by_systemd: bool,
     pub learning: Option<LearningStatus>,
     pub degraded: Vec<String>,
+    pub shields: Option<ShieldsStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShieldsStatus {
+    pub feed_version: u64,
+    pub trust_anchor: String,
+    pub kernel: KernelFacts,
+    pub problem: Option<String>,
+    pub notes: Vec<String>,
+    pub shields: Vec<ShieldStatus>,
+    pub withdrawn: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShieldStatus {
+    pub id: String,
+    pub title: String,
+    pub mode: &'static str,
+    pub why: String,
+    pub would_deny: u64,
+    pub programs: Vec<String>,
+    pub since: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1002,6 +1207,14 @@ pub struct LearningStatus {
     pub last_snapshot: Option<String>,
 }
 
+/// A module load or usermode-helper exec the gate let through with no
+/// reason against it.
+fn passed_gate(e: &GuardEvent) -> bool {
+    matches!(e.hook, Hook::KernelReadFile | Hook::BprmCheck)
+        && !e.denied
+        && e.reason & (REASON_UNTRUSTED | REASON_BLOCKED) == 0
+}
+
 /// Whether the policy in force cuts (denies, or under --observe would deny)
 /// the operation of `e`, as opposed to auditing it only for learning.
 fn cut_covers(cut: &Cut, relaxed: bool, e: &GuardEvent) -> bool {
@@ -1024,7 +1237,7 @@ fn cut_covers(cut: &Cut, relaxed: bool, e: &GuardEvent) -> bool {
             (e.reason & REASON_UNTRUSTED != 0 && cut.module_integrity)
                 || (e.reason & REASON_BLOCKED != 0 && !cut.blocked_modules.is_empty())
         }
-        Hook::BprmCheck => cut.executor,
+        Hook::BprmCheck => e.reason & REASON_UNTRUSTED != 0 && cut.executor,
     }
 }
 
@@ -1096,6 +1309,7 @@ struct Pending {
     resolver: Resolver,
     /// The policy file exists (learning only otherwise).
     present: bool,
+    settings: ShieldSettings,
 }
 
 fn prepare(policy_path: &Path, optional: bool) -> Result<Pending, String> {
@@ -1105,6 +1319,7 @@ fn prepare(policy_path: &Path, optional: bool) -> Result<Pending, String> {
             kernel: Vec::new(),
             resolver: Resolver::new(Vec::new())?,
             present: false,
+            settings: ShieldSettings::default(),
         });
     }
     let policy = policy::load_policy(policy_path)?;
@@ -1123,6 +1338,7 @@ fn prepare(policy_path: &Path, optional: bool) -> Result<Pending, String> {
         kernel: policy.kernel,
         resolver: Resolver::new(policy.allow)?,
         present: true,
+        settings: policy.shields,
     })
 }
 
@@ -1240,103 +1456,131 @@ fn inside_note(cut: &Cut) -> String {
     }
 }
 
-/// What the guard does with one operation: the policy's action where it
-/// cuts it; otherwise, while learning, audit, so the operation is seen.
-fn action_for(cut_it: bool, act: Action, learning: bool) -> Action {
-    if cut_it {
-        act
-    } else if learning {
-        Action::Audit
-    } else {
-        Action::None
+/// How strong an action is: deny over audit over nothing.
+fn rank(a: Action) -> u8 {
+    match a {
+        Action::None => 0,
+        Action::Audit => 1,
+        Action::Deny => 2,
     }
 }
 
-/// The operations a policy cuts, with its action, and while learning the
-/// watched ones it does not cut, with audit.
-fn merge<T: PartialEq>(
-    cut: Vec<T>,
-    watched: Vec<T>,
-    act: Action,
-    learning: bool,
-) -> Vec<(T, Action)> {
+fn stronger(a: Action, b: Action) -> Action {
+    if rank(b) > rank(a) { b } else { a }
+}
+
+/// Every operation of every source, once, with the strongest action any
+/// source gives it.
+fn combine<T: PartialEq>(sources: Vec<(Vec<T>, Action)>) -> Vec<(T, Action)> {
     let mut v: Vec<(T, Action)> = Vec::new();
-    for o in watched.into_iter().filter(|_| learning) {
-        if !cut.contains(&o) {
-            v.push((o, Action::Audit));
+    for (items, a) in sources {
+        if a == Action::None {
+            continue;
+        }
+        for it in items {
+            match v.iter_mut().find(|(x, _)| *x == it) {
+                Some(e) => e.1 = stronger(e.1, a),
+                None => v.push((it, a)),
+            }
         }
     }
-    v.extend(cut.into_iter().map(|o| (o, act)));
     v
 }
 
-/// Writes the whole of a policy to the guard: every family, user namespace
-/// creation, the operations cut inside user namespaces, the module stages
-/// and the allow rules. What the policy leaves out is set back to nothing,
-/// or, while `learning`, to audit, so applying a new policy over an old one
-/// leaves no trace of the old.
+/// The strongest action among the layers whose cut matches.
+fn strongest(layers: &[(&Cut, Action)], cuts: impl Fn(&Cut) -> bool) -> Action {
+    layers
+        .iter()
+        .filter(|(c, _)| cuts(c))
+        .fold(Action::None, |acc, (_, a)| stronger(acc, *a))
+}
+
+/// Writes the policy, the shields in force and learning to the guard. Each
+/// layer is a cut with one action: the policy's (deny, or audit under
+/// --observe) and each shield's (audit while it proves itself, deny once
+/// enforced); an operation gets the strongest action of the layers that
+/// cut it, and while `learning` what none cuts is audited, so it is seen.
+/// The autoload matrix, module integrity and the executor gate are the
+/// policy's alone. Everything is written every time, so nothing of an
+/// earlier policy or shield set is left behind.
 #[allow(clippy::too_many_arguments)]
 fn apply(
     g: &Guard,
     cut: &Cut,
+    act: Action,
+    shields: &[(Cut, Action)],
     kernel: &[KernelApproval],
     rules: &[AllowRule],
     ksyms: &Ksyms,
-    act: Action,
     learning: bool,
     log: &mut Log,
 ) -> Result<(), String> {
     let err = |what: &str, e: &dyn std::fmt::Display| format!("cannot set {what}: {e}");
+    let mut layers: Vec<(&Cut, Action)> = vec![(cut, act)];
+    layers.extend(shields.iter().map(|(c, a)| (c, *a)));
+    let watch = |b: bool| {
+        if learning && b {
+            Action::Audit
+        } else {
+            Action::None
+        }
+    };
     g.set_allow_rules(rules)
         .map_err(|e| err("allow rules", &e))?;
-    let families = cut.socket_families.resolve();
     for f in 0..MAX_FAMILY {
-        let a = action_for(
-            families.contains(&f),
-            act,
-            learning && !learn::EVERYDAY_FAMILIES.contains(&f),
+        let a = stronger(
+            strongest(&layers, |c| c.socket_families.resolve().contains(&f)),
+            watch(!learn::EVERYDAY_FAMILIES.contains(&f)),
         );
         g.set_socket_family(f, a)
             .map_err(|e| err("socket families", &e))?;
     }
-    g.set_userns(action_for(cut.userns, act, learning))
+    g.set_userns(stronger(strongest(&layers, |c| c.userns), watch(true)))
         .map_err(|e| err("user namespaces", &e))?;
     // The operations learning watches inside user namespaces: the defaults
     // and overlay.
     let watched = learn::audited_inside();
-    g.set_userns_inside(&merge(
-        policy::inside_sockets(&cut.userns_inside),
-        policy::inside_sockets(&watched),
-        act,
-        learning,
-    ))
-    .map_err(|e| err("operations inside user namespaces", &e))?;
-    g.set_userns_sockopt(&merge(
-        policy::inside_sockopts(&cut.userns_inside),
-        policy::inside_sockopts(&watched),
-        act,
-        learning,
-    ))
-    .map_err(|e| err("socket options inside user namespaces", &e))?;
-    g.set_sockopt_rules(&merge(
-        policy::option_sockopts(&cut.socket_options),
+    let from_layers = |f: &dyn Fn(&Cut) -> Vec<_>| -> Vec<(Vec<_>, Action)> {
+        layers.iter().map(|(c, a)| (f(c), *a)).collect()
+    };
+    let mut inside = from_layers(&|c: &Cut| policy::inside_sockets(&c.userns_inside));
+    inside.push((policy::inside_sockets(&watched), watch(true)));
+    g.set_userns_inside(&combine(inside))
+        .map_err(|e| err("operations inside user namespaces", &e))?;
+    let mut sockopts: Vec<(Vec<(i32, i32)>, Action)> = layers
+        .iter()
+        .map(|(c, a)| (policy::inside_sockopts(&c.userns_inside), *a))
+        .collect();
+    sockopts.push((policy::inside_sockopts(&watched), watch(true)));
+    g.set_userns_sockopt(&combine(sockopts))
+        .map_err(|e| err("socket options inside user namespaces", &e))?;
+    let mut options: Vec<(Vec<(i32, i32)>, Action)> = layers
+        .iter()
+        .map(|(c, a)| (policy::option_sockopts(&c.socket_options), *a))
+        .collect();
+    options.push((
         policy::option_sockopts(&policy::SocketOption::ALL),
-        act,
-        learning,
-    ))
-    .map_err(|e| err("socket options", &e))?;
+        watch(true),
+    ));
+    g.set_sockopt_rules(&combine(options))
+        .map_err(|e| err("socket options", &e))?;
     if g.plan().iter().any(|(h, _)| *h == Hook::NetlinkSend) {
-        g.set_netsched(action_for(
-            cut.userns_inside.contains(&UsernsOp::NetSched),
-            act,
-            learning,
+        g.set_netsched(stronger(
+            strongest(&layers, |c| c.userns_inside.contains(&UsernsOp::NetSched)),
+            watch(true),
         ))
         .map_err(|e| err("traffic control inside user namespaces", &e))?;
     }
-    let (host_only, fs_types) = policy::inside_fs(&cut.userns_inside);
-    let (_, watched_types) = policy::inside_fs(&watched);
-    let fs_types = merge(fs_types, watched_types, act, learning);
-    g.set_userns_fs(action_for(host_only, act, learning), &fs_types)
+    let host_only = stronger(
+        strongest(&layers, |c| policy::inside_fs(&c.userns_inside).0),
+        watch(true),
+    );
+    let mut types: Vec<(Vec<&str>, Action)> = layers
+        .iter()
+        .map(|(c, a)| (policy::inside_fs(&c.userns_inside).1, *a))
+        .collect();
+    types.push((policy::inside_fs(&watched).1, watch(true)));
+    g.set_userns_fs(host_only, &combine(types))
         .map_err(|e| err("mounts inside user namespaces", &e))?;
     if cut.module_autoload {
         let risky: Vec<&str> = cut.risky_modules.iter().map(String::as_str).collect();
@@ -1372,20 +1616,206 @@ fn apply(
     } else {
         g.disable_kmod_matrix()
             .map_err(|e| err("module matrix", &e))?;
-        g.set_module_default(action_for(false, act, learning))
+        g.set_module_default(watch(true))
             .map_err(|e| err("module requests", &e))?;
     }
-    let blocked: Vec<&str> = cut.blocked_modules.iter().map(String::as_str).collect();
+    let blocked = combine(
+        layers
+            .iter()
+            .map(|(c, a)| (c.blocked_modules.iter().map(String::as_str).collect(), *a))
+            .collect(),
+    );
     g.set_blocked_modules(&blocked)
         .map_err(|e| err("blocked modules", &e))?;
+    let on = |b: bool| if b { act } else { Action::None };
     g.set_load_policy(&LoadPolicy {
-        integrity: action_for(cut.module_integrity, act, learning),
-        // A shield's block: nothing for learning to watch.
-        blocked: action_for(!blocked.is_empty(), act, false),
-        executor: action_for(cut.executor, act, learning),
+        integrity: stronger(on(cut.module_integrity), watch(true)),
+        // The strongest block; each module carries its own action.
+        blocked: blocked
+            .iter()
+            .fold(Action::None, |acc, (_, a)| stronger(acc, *a)),
+        executor: stronger(on(cut.executor), watch(true)),
     })
     .map_err(|e| err("load and executor stages", &e))?;
     Ok(())
+}
+
+/// A shield as the daemon holds it.
+#[derive(Debug, Clone)]
+struct Live {
+    stored: Stored,
+    applies: Applies,
+    mode: Mode,
+    why: String,
+}
+
+/// The daemon's shields: the store, what it loaded, and what each does.
+#[derive(Debug)]
+struct ShieldState {
+    store: Store,
+    anchor_path: PathBuf,
+    anchor: Option<speculor_shield::envelope::Envelope>,
+    facts: KernelFacts,
+    live: Vec<Live>,
+    withdrawn: Vec<(String, Option<String>)>,
+    feed_version: u64,
+    runtime: BTreeMap<String, Runtime>,
+    notes: Vec<String>,
+    /// Why the stored shields could not be read (the last good set stays).
+    problem: Option<String>,
+    dirty: bool,
+}
+
+impl ShieldState {
+    fn new(opts: &ShieldOpts) -> Self {
+        let store = Store::new(&opts.store);
+        let runtime = store.runtime();
+        Self {
+            anchor: shield::load_anchor(&opts.anchor).ok(),
+            anchor_path: opts.anchor.clone(),
+            facts: KernelFacts::read(Path::new("/")),
+            live: Vec::new(),
+            withdrawn: Vec::new(),
+            feed_version: 0,
+            runtime,
+            notes: Vec::new(),
+            problem: None,
+            dirty: false,
+            store,
+        }
+    }
+
+    /// Reads the store again. A store that fails its check leaves the last
+    /// good set in force (D25f).
+    fn load(&mut self) {
+        let Some(anchor) = &self.anchor else {
+            return;
+        };
+        match self.store.load(anchor, speculor_shield::time::now()) {
+            Ok(l) => {
+                self.live = l
+                    .shields
+                    .into_iter()
+                    .map(|stored| Live {
+                        applies: shield::applies(&stored.shield.kernel, &self.facts),
+                        stored,
+                        mode: Mode::Off,
+                        why: String::new(),
+                    })
+                    .collect();
+                for l in &mut self.live {
+                    let rt = self.runtime.entry(l.stored.shield.id.clone()).or_default();
+                    if rt.sha256 != l.stored.sha256 {
+                        // A new version of the shield starts over.
+                        *rt = Runtime {
+                            sha256: l.stored.sha256.clone(),
+                            ..Runtime::default()
+                        };
+                        self.dirty = true;
+                    }
+                    l.mode = rt.mode.unwrap_or(Mode::Off);
+                }
+                self.withdrawn = l.withdrawn;
+                self.feed_version = l.feed_version;
+                self.notes = l.notes;
+                self.problem = None;
+            }
+            Err(e) => {
+                self.problem = Some(format!(
+                    "the stored shields failed their check ({e}); the last good set stays"
+                ));
+            }
+        }
+    }
+
+    /// What each shield does now; returns the changes, to report.
+    fn evaluate(&mut self, settings: &ShieldSettings) -> Vec<(String, Mode, String)> {
+        let now = speculor_shield::time::now();
+        let mut changes = Vec::new();
+        for l in &mut self.live {
+            let id = l.stored.shield.id.clone();
+            let rt = self.runtime.entry(id.clone()).or_default();
+            let before = rt.first_active;
+            let (mode, why) = shield::evaluate(&l.stored.shield, &l.applies, settings, rt, now);
+            if rt.first_active != before {
+                self.dirty = true;
+            }
+            if rt.mode != Some(mode) {
+                rt.mode = Some(mode);
+                rt.since = Some(now);
+                self.dirty = true;
+                changes.push((id, mode, why.clone()));
+            }
+            l.mode = mode;
+            l.why = why;
+        }
+        changes
+    }
+
+    fn layers(&self, observe: bool) -> Vec<(Cut, Action)> {
+        self.live
+            .iter()
+            .filter_map(|l| match l.mode {
+                Mode::Audit | Mode::Held => Some((l.stored.shield.cut.clone(), Action::Audit)),
+                Mode::Enforce if observe => Some((l.stored.shield.cut.clone(), Action::Audit)),
+                Mode::Enforce => Some((l.stored.shield.cut.clone(), Action::Deny)),
+                Mode::Off => None,
+            })
+            .collect()
+    }
+
+    /// The shields in force whose cut covers `e`'s operation.
+    fn covering(&self, e: &GuardEvent) -> Vec<(String, Mode)> {
+        self.live
+            .iter()
+            .filter(|l| l.mode != Mode::Off && cut_covers(&l.stored.shield.cut, false, e))
+            .map(|l| (l.stored.shield.id.clone(), l.mode))
+            .collect()
+    }
+
+    fn save(&mut self) -> Option<String> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        self.store.save_runtime(&self.runtime).err()
+    }
+
+    fn status(&self) -> ShieldsStatus {
+        ShieldsStatus {
+            feed_version: self.feed_version,
+            trust_anchor: match &self.anchor {
+                Some(_) => self.anchor_path.display().to_string(),
+                None => format!(
+                    "none at {}: this build has no root of trust yet (the key ceremony is \
+                     pending), so no shield applies",
+                    self.anchor_path.display()
+                ),
+            },
+            kernel: self.facts.clone(),
+            problem: self.problem.clone(),
+            notes: self.notes.clone(),
+            shields: self
+                .live
+                .iter()
+                .map(|l| {
+                    let rt = self.runtime.get(&l.stored.shield.id);
+                    ShieldStatus {
+                        id: l.stored.shield.id.clone(),
+                        title: l.stored.shield.title.clone(),
+                        mode: l.mode.label(),
+                        why: l.why.clone(),
+                        would_deny: rt.map_or(0, |r| r.would_deny),
+                        programs: rt
+                            .map(|r| r.programs.iter().cloned().collect())
+                            .unwrap_or_default(),
+                        since: rt.and_then(|r| r.since).map(speculor_shield::time::format),
+                    }
+                })
+                .collect(),
+            withdrawn: self.withdrawn.clone(),
+        }
+    }
 }
 
 /// The program behind an event, as a person reads it.
@@ -1411,9 +1841,20 @@ struct Decision {
     file: String,
     who: String,
     why: Vec<&'static str>,
+    /// Shields that cut the operation, with what each does.
+    shields: Vec<String>,
 }
 
 impl Decision {
+    fn reasons(&self) -> String {
+        self.why
+            .iter()
+            .map(|w| (*w).to_string())
+            .chain(self.shields.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     fn line(&self) -> String {
         format!(
             "{} {} {}{}  {}  [{}]",
@@ -1422,7 +1863,7 @@ impl Decision {
             self.op,
             self.file,
             self.who,
-            self.why.join(", ")
+            self.reasons()
         )
     }
 
@@ -1433,7 +1874,7 @@ impl Decision {
             ("SPECULOR_VERDICT", self.verdict.trim().to_string()),
             ("SPECULOR_HOOK", e.hook.name().to_string()),
             ("SPECULOR_OPERATION", self.op.clone()),
-            ("SPECULOR_REASON", self.why.join(", ")),
+            ("SPECULOR_REASON", self.reasons()),
         ];
         if e.origin.kthread {
             f.push(("SPECULOR_PROGRAM", self.who.clone()));
@@ -1533,6 +1974,7 @@ fn decision(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> Deci
         file,
         who,
         why,
+        shields: Vec::new(),
     }
 }
 
@@ -1744,6 +2186,34 @@ mod tests {
             text.contains("kill -HUP 7") && text.contains("remove \"xtables\""),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_trusted_helper_exec_is_not_a_decision() {
+        let trusted = GuardEvent {
+            denied: false,
+            action: Action::Audit as u8,
+            ..denied(Hook::BprmCheck, 0, 0, 0)
+        };
+        assert!(
+            passed_gate(&trusted),
+            "root-owned modprobe, nothing against it"
+        );
+        let untrusted = GuardEvent {
+            reason: REASON_UNTRUSTED,
+            ..trusted.clone()
+        };
+        assert!(
+            !passed_gate(&untrusted),
+            "an untrusted file is reported, audited or denied"
+        );
+        assert!(!passed_gate(&denied(
+            Hook::BprmCheck,
+            0,
+            0,
+            REASON_UNTRUSTED
+        )));
+        assert!(!passed_gate(&denied(Hook::SocketCreate, 38, 0, 0)));
     }
 
     #[test]

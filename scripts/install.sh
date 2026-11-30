@@ -39,6 +39,11 @@ if [[ -e "$UNITS/speculor-learn.service" ]]; then
   as_root rm -f "$UNITS/speculor-learn.service"
   echo "Removed speculor-learn.service: speculor.service learns now, continuing from $STATE."
 fi
+# The root of trust shields are checked against (ADR 0010), once the key
+# ceremony has made one; until then no shield can be imported.
+if [[ -f packaging/trust/root.json ]]; then
+  as_root install -D -m0644 packaging/trust/root.json /usr/share/speculor/root.json
+fi
 as_root install -d -m0755 "$CONF"
 as_root test -e "$CONF/speculor.env" || as_root install -m0644 packaging/speculor.env "$CONF/speculor.env"
 as_root install -d -m0700 "$STATE"

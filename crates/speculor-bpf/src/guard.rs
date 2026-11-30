@@ -1279,14 +1279,28 @@ impl Guard {
             .update(&0u32.to_ne_bytes(), &b, MapFlags::ANY)
     }
 
-    /// Modules active shields block at load, by module name (`-` and `_`
-    /// are the same).
-    pub fn set_blocked_modules(&self, names: &[&str]) -> libbpf_rs::Result<()> {
-        let keys = names
+    /// Modules blocked at load, by module name (`-` and `_` are the same),
+    /// each with its action ([`Action::None`] entries are left out). The
+    /// load stage must be on ([`LoadPolicy::blocked`] not
+    /// [`Action::None`]) for any of them to count.
+    pub fn set_blocked_modules(&self, modules: &[(&str, Action)]) -> libbpf_rs::Result<()> {
+        let wanted = modules
             .iter()
-            .map(|n| module_key(&n.replace('-', "_")).map(|k| k.to_vec()))
+            .filter(|(_, a)| *a != Action::None)
+            .map(|(n, a)| module_key(&n.replace('-', "_")).map(|k| (k.to_vec(), *a)))
             .collect::<io::Result<Vec<_>>>()?;
-        replace_set(&self.skel.maps.blocked_modules, keys)
+        let map = &self.skel.maps.blocked_modules;
+        let stale: Vec<Vec<u8>> = map
+            .keys()
+            .filter(|k| !wanted.iter().any(|(w, _)| w == k))
+            .collect();
+        for (k, a) in &wanted {
+            map.update(k, &[*a as u8], MapFlags::ANY)?;
+        }
+        for k in stale {
+            map.delete(&k)?;
+        }
+        Ok(())
     }
 
     /// Counts repeated decisions in the kernel instead of reporting each
