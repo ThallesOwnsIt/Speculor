@@ -1440,6 +1440,7 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
             // A child that execs `true`: the hook sees the exec before the
             // child becomes `true`.
             match Command::new("true")
+                .env_remove("NOTIFY_SOCKET")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1453,6 +1454,7 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
             // Runs in a child: a new user namespace changes nothing for this
             // process or anyone else, and the child exits immediately.
             match Command::new("unshare")
+                .env_remove("NOTIFY_SOCKET")
                 .args(["--user", "true"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

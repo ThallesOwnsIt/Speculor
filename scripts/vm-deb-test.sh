@@ -120,7 +120,24 @@ sudo modprobe -r tcp_vegas 2>/dev/null || true
 
 echo "== a policy: AF_ALG cut, rehearsed, then enforced"
 expect_alg ok "AF_ALG works before a policy"
-printf '[cut]\nsocket_families = [38]\n' | sudo tee /etc/speculor/policy.toml >/dev/null
+# Rules naming services make the daemon run systemctl to resolve them; one
+# names a service that does not exist, so it keeps trying.
+sudo tee /etc/speculor/policy.toml >/dev/null <<'POLICY'
+[cut]
+socket_families = [38]
+
+[[allow]]
+hook = "socket_create"
+family = 38
+exe = "/usr/sbin/sshd"
+unit = "ssh.service"
+
+[[allow]]
+hook = "socket_create"
+family = 38
+exe = "/usr/bin/true"
+unit = "speculor-test-missing.service"
+POLICY
 sudo systemctl reload speculor; sleep 2
 check "observing (the package rehearses first)" sudo bash -c "speculor status | grep -q observing"
 expect_alg ok "observing: still allowed"
@@ -131,6 +148,8 @@ sudo sed -i 's/^SPECULOR_ARGS=.*/SPECULOR_ARGS=/' /etc/speculor/speculor.env
 sudo systemctl restart speculor; sleep 3
 check "enforcing" sudo bash -c "speculor status | grep -q enforcing"
 expect_alg PermissionError "enforcing: AF_ALG denied (EPERM)"
+sleep 8
+check "no child of speculor sends systemd notifications" bash -c "! sudo journalctl -b --no-pager | grep -q 'Got notification message from PID'"
 sleep 1
 sudo journalctl -u speculor --no-pager | grep -m1 'DENY.*AF_ALG (38)' | cut -c1-200 | sed 's/^/  | /'
 

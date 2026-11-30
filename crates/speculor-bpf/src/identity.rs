@@ -209,7 +209,12 @@ pub fn unit_cgroup(unit: &str) -> io::Result<PathBuf> {
             format!("invalid unit name {unit:?}"),
         ));
     }
+    // Never hand systemd's notification socket to a child: systemctl reports
+    // its exit status there (systemd 254 and later), which systemd refuses
+    // from anyone but the service's main process, and a stream of those
+    // during a daemon-reload has crashed systemd 255.
     let out = std::process::Command::new("systemctl")
+        .env_remove("NOTIFY_SOCKET")
         .args(["show", "--property=ControlGroup", "--value", "--", unit])
         .stderr(std::process::Stdio::null())
         .output()
@@ -231,6 +236,7 @@ pub fn unit_slice_cgroup(unit: &str) -> io::Result<PathBuf> {
     unit_cgroup(unit).map_or_else(
         |_| {
             let out = std::process::Command::new("systemctl")
+                .env_remove("NOTIFY_SOCKET")
                 .args(["show", "--property=Slice", "--value", "--", unit])
                 .stderr(std::process::Stdio::null())
                 .output()
