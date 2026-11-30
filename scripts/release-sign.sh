@@ -29,7 +29,9 @@ gh release download "$tag" -R "$repo" -D "$work" -p SHA256SUMS -p '*.deb'
 
 echo "== the key is a signing key GitHub publishes for $owner"
 keys_url="https://api.github.com/users/$owner/ssh_signing_keys"
-curl -fsS "$keys_url" | grep -o '"key": *"[^"]*"' | cut -d'"' -f4 > "$work/keys"
+curl -fsS "$keys_url" > "$work/keys.json"
+# No signing key yet: an empty list (grep finds nothing; that is not an error here).
+{ grep -o '"key": *"[^"]*"' "$work/keys.json" || true; } | cut -d'"' -f4 > "$work/keys"
 read -r ktype kblob _ < "$key.pub"
 grep -qF "$ktype $kblob" "$work/keys" \
   || { echo "$key.pub is not among your signing keys ($keys_url): add it on GitHub as a Signing key first"; exit 1; }

@@ -40,7 +40,7 @@ jobs:
           cargo build --locked -p speculor-bpf --example lab
           sudo ./target/debug/examples/lab
       - name: Keep runner posture
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: posture-runner
           path: posture-runner.json
