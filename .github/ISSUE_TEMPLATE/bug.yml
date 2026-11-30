@@ -1,0 +1,39 @@
+name: Bug report / Relatar bug
+description: Something does not work as described. / Algo não funciona como descrito.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems in speculor go to security@speculor.pro, not here. / Problemas de segurança no speculor vão para security@speculor.pro, não aqui.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / O que aconteceu
+      description: What you expected, and what happened instead. If a cut broke something, paste the DENY line. / O que você esperava e o que aconteceu. Se um corte quebrou algo, cole a linha DENY.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / Como reproduzir
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: speculor --version
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution and kernel / Distribuição e kernel
+      description: e.g. Ubuntu 24.04, 6.8.0-51-generic (uname -r)
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: speculor report (optional / opcional)
+      description: Output of `sudo speculor report`. Read it first; it names programs, services and users of the host. / Saída do `sudo speculor report`. Leia antes; ela cita programas, serviços e usuários do host.

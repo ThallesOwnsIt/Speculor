@@ -1,0 +1,16 @@
+name: Suggestion / Sugestão
+description: An idea, a missing feature, or something that could work better. / Uma ideia, algo que falta, ou algo que poderia funcionar melhor.
+labels: [suggestion]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What you want to do / O que você quer fazer
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why, and what you do today instead / Por quê, e o que você faz hoje no lugar
+    validations:
+      required: true
