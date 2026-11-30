@@ -48,6 +48,32 @@ fn setsockopt_int(fd: i32, level: i32, name: i32, value: i32) {
     }
 }
 
+#[allow(unsafe_code)]
+fn netlink_route() -> i32 {
+    // SAFETY: a plain syscall; the descriptor lives as long as the process.
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
+    assert!(fd >= 0, "netlink socket");
+    fd
+}
+
+#[allow(unsafe_code)]
+fn send_netlink(fd: i32, msg: &[u8]) {
+    // SAFETY: a valid socket, a buffer of the length given, a zeroed
+    // sockaddr_nl (the kernel).
+    unsafe {
+        let mut dst: libc::sockaddr_nl = std::mem::zeroed();
+        dst.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        libc::sendto(
+            fd,
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            (&raw const dst).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rounds: usize = args.get(1).and_then(|r| r.parse().ok()).unwrap_or(9);
@@ -63,11 +89,30 @@ fn main() {
     let sol_ip = measure(rounds, calls, || {
         setsockopt_int(fd, libc::IPPROTO_IP, libc::IP_TTL, 64)
     });
+    // A TCP option other than TCP_ULP: returns at once too.
+    let tcp = Socket::new(Domain::IPV4, Type::STREAM, None).expect("tcp socket");
+    let tcp_fd = tcp.as_raw_fd();
+    let tcp_nodelay = measure(rounds, calls, || {
+        setsockopt_int(tcp_fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)
+    });
+    // A netlink send on the host's network: the traffic control program
+    // returns after a lookup and two reads.
+    let nl = netlink_route();
+    let noop = {
+        let mut m = [0u8; 16];
+        m[0..4].copy_from_slice(&16u32.to_ne_bytes());
+        m[4..6].copy_from_slice(&1u16.to_ne_bytes()); // NLMSG_NOOP
+        m[6..8].copy_from_slice(&1u16.to_ne_bytes()); // NLM_F_REQUEST
+        m
+    };
+    let netlink = measure(rounds, calls, || send_netlink(nl, &noop));
     // socket_create for a family no cut covers, then close.
     let socket_inet = measure(rounds, calls / 4, || {
         drop(Socket::new(Domain::IPV4, Type::DGRAM, None));
     });
     println!("setsockopt SOL_SOCKET/SO_REUSEADDR {sol_socket:8.1} ns");
     println!("setsockopt SOL_IP/IP_TTL           {sol_ip:8.1} ns");
+    println!("setsockopt SOL_TCP/TCP_NODELAY     {tcp_nodelay:8.1} ns");
+    println!("netlink send NLMSG_NOOP (route)    {netlink:8.1} ns");
     println!("socket AF_INET + close             {socket_inet:8.1} ns");
 }

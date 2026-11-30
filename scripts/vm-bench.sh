@@ -20,7 +20,8 @@ if [[ "${1:-}" == "--in-guest" ]]; then
 [cut]
 socket_families = "rare"
 userns = true
-userns_inside = ["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup", "fs-overlay"]
+userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup", "fs-overlay"]
+socket_options = ["tcp-ulp"]
 module_autoload = true
 module_integrity = true
 executor = true

@@ -63,6 +63,13 @@
 #define CAP_SYS_MODULE 16
 #define SOL_IP 0
 #define SOL_IPV6 41
+#define SOL_TCP 6
+#define TCP_ULP 31
+#define NETLINK_ROUTE 0
+#define NLMSG_HDRLEN 16
+/* Messages of one netlink send the program walks; a longer batch on a
+ * network a user namespace owns is refused whole while the cut is on. */
+#define NETLINK_SEND_MAX_MSGS 64
 /* include/linux/fs.h: the filesystem can be mounted by root in a user
  * namespace. */
 #define FS_USERNS_MOUNT 8
@@ -88,6 +95,7 @@ enum guard_hook {
 	GH_BPRM_CHECK = 5,
 	GH_SOCKET_SETSOCKOPT = 6,
 	GH_FS_PARAM = 7,
+	GH_NETLINK_SEND = 8,
 };
 
 /* Origin classes of the request matrix (ADR 0005), in events. */
@@ -332,6 +340,30 @@ struct {
 	__type(key, struct sockopt_key);
 	__type(value, __u8);
 } userns_sockopt SEC(".maps");
+
+/*
+ * Traffic control configuration (qdiscs, classes, filters, actions, chains
+ * over rtnetlink) on networks owned by a user namespace (ADR 0008): the
+ * action, in one slot. The message types are fixed in tc_config_type().
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u8);
+} netsched_cut SEC(".maps");
+
+/*
+ * Socket options cut for everyone, same key: TCP upper-layer protocols
+ * (TCP_ULP: kTLS, ESP over TCP, SMC). The hook does not see the option's
+ * value, so a cut on TCP_ULP covers every ULP.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16);
+	__type(key, struct sockopt_key);
+	__type(value, __u8);
+} sockopt_rules SEC(".maps");
 
 /*
  * Mounts set up from a user namespace (ADR 0006): filesystem types cut by
@@ -699,7 +731,7 @@ static __always_inline int allowlisted(__u8 hook, __u32 family, int protocol,
 		key.has_protocol = 0;
 		key.protocol = 0;
 	}
-	if (hook == GH_KERNEL_MODULE_REQUEST || hook == GH_FS_PARAM) {
+	if (hook == GH_KERNEL_MODULE_REQUEST || hook == GH_FS_PARAM || hook == GH_SOCKET_SETSOCKOPT) {
 		__builtin_memcpy(key.module, module->c, MODULE_NAME_LEN);
 		if (set_allows(&key, id))
 			return 1;
@@ -1101,6 +1133,142 @@ int BPF_PROG(t1b_socket_create, int family, int type, int protocol, int kern, in
 	return guard_socket(family, type, protocol, kern, GT_T1B);
 }
 
+/* ---- netlink_send --------------------------------------------------------- */
+
+/* RTM_{NEW,DEL}{QDISC,TCLASS,TFILTER,ACTION,CHAIN}: changing traffic control. */
+static __always_inline int tc_config_type(__u16 type)
+{
+	switch (type) {
+	case 36: /* RTM_NEWQDISC */
+	case 37: /* RTM_DELQDISC */
+	case 40: /* RTM_NEWTCLASS */
+	case 41: /* RTM_DELTCLASS */
+	case 44: /* RTM_NEWTFILTER */
+	case 45: /* RTM_DELTFILTER */
+	case 48: /* RTM_NEWACTION */
+	case 49: /* RTM_DELACTION */
+	case 100: /* RTM_NEWCHAIN */
+	case 101: /* RTM_DELCHAIN */
+		return 1;
+	}
+	return 0;
+}
+
+static __always_inline void netlink_event(const struct caller *c, const struct identity *id, __u8 kind,
+					  __u8 tier, __u8 action, __u8 allowed, int protocol,
+					  int type, __u8 reason)
+{
+	struct guard_event *e = event_start(c, id, kind, GH_NETLINK_SEND, tier, action, allowed);
+
+	if (!e)
+		return;
+	/* The netlink protocol, and in type the message type found (0: more
+	 * messages than the program walks). */
+	e->family = 16;
+	e->type = type;
+	e->protocol = protocol;
+	e->reason = reason;
+	bpf_ringbuf_submit(e, 0);
+}
+
+struct nlmsg_head {
+	__u32 len;
+	__u16 type;
+	__u16 flags;
+};
+
+static __always_inline int guard_netlink_send(struct sock *sk, struct sk_buff *skb, __u8 tier)
+{
+	union module_name none = {};
+	struct identity id = {};
+	struct nlmsg_head h;
+	struct caller c = {};
+	unsigned char *data;
+	__u32 zero = 0;
+	__u32 left, off = 0, msglen;
+	__u8 *action;
+	__u8 allowed;
+	int protocol, type = -1, walked_all = 1, i;
+
+	if (canary_armed()) {
+		caller_load(&c);
+		if (caller_is(&c, c.canary_tgid)) {
+			identity_load(&id);
+			netlink_event(&c, &id, GE_CANARY, tier, GA_NONE, 0,
+				      BPF_CORE_READ(sk, sk_protocol), 0, 0);
+		}
+	}
+	/* Every netlink send passes here: one lookup while nothing is cut. */
+	action = bpf_map_lookup_elem(&netsched_cut, &zero);
+	if (!action || *action == GA_NONE)
+		return 0;
+	protocol = BPF_CORE_READ(sk, sk_protocol);
+	if (protocol != NETLINK_ROUTE)
+		return 0;
+	/* The socket's network, as for x_tables: its owner configures it from
+	 * outside the user namespace too. */
+	if (BPF_CORE_READ(sk, __sk_common.skc_net.net, user_ns, level) == 0)
+		return 0;
+
+	/*
+	 * Every message of the batch, walked the way netlink_rcv_skb() will
+	 * process it: stop at a length the kernel would stop at too, so a
+	 * traffic control message cannot hide behind a harmless one.
+	 */
+	data = BPF_CORE_READ(skb, data);
+	left = BPF_CORE_READ(skb, len);
+	for (i = 0; i < NETLINK_SEND_MAX_MSGS; i++) {
+		if (left < NLMSG_HDRLEN || bpf_probe_read_kernel(&h, sizeof(h), data + off)) {
+			walked_all = 0;
+			break;
+		}
+		if (h.len < NLMSG_HDRLEN || h.len > left) {
+			walked_all = 0;
+			break;
+		}
+		if (tc_config_type(h.type)) {
+			type = h.type;
+			break;
+		}
+		msglen = (h.len + 3) & ~3U;
+		if (msglen > left)
+			msglen = left;
+		off += msglen;
+		left -= msglen;
+	}
+	if (type < 0) {
+		if (!walked_all || left < NLMSG_HDRLEN)
+			return 0;
+		type = 0; /* more messages than walked */
+	}
+
+	caller_load(&c);
+	if (!in_scope(&c))
+		return 0;
+	identity_load(&id);
+	allowed = allowlisted(GH_NETLINK_SEND, 0, 0, &none, &id);
+	if (!already_reported(GH_NETLINK_SEND, *action, allowed, GR_USERNS, &id, 16, type, protocol,
+			      0))
+		netlink_event(&c, &id, GE_DECISION, tier, *action, allowed, protocol, type, GR_USERNS);
+	return verdict(*action == GA_DENY && !allowed);
+}
+
+SEC("lsm/netlink_send")
+int BPF_PROG(t1_netlink_send, struct sock *sk, struct sk_buff *skb, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_netlink_send(sk, skb, GT_T1);
+}
+
+SEC("fmod_ret/security_netlink_send")
+int BPF_PROG(t1b_netlink_send, struct sock *sk, struct sk_buff *skb, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_netlink_send(sk, skb, GT_T1B);
+}
+
 /* ---- socket_setsockopt -------------------------------------------------- */
 
 static __always_inline void sockopt_event(const struct caller *c, const struct identity *id, __u8 kind,
@@ -1124,16 +1292,20 @@ static __always_inline void sockopt_event(const struct caller *c, const struct i
 static __always_inline int guard_setsockopt(struct socket *sock, int level, int optname, __u8 tier)
 {
 	struct sockopt_key key = {};
-	union module_name none = {};
+	union module_name option = {};
 	struct identity id = {};
 	struct caller c = {};
 	struct sock *sk;
 	__u8 *action;
 	__u8 allowed;
+	__u8 reason = 0;
 	int family;
 
-	/* Every setsockopt passes here; most are at other levels. */
-	if (level != SOL_IP && level != SOL_IPV6)
+	/*
+	 * Every setsockopt passes here; most are at other levels, and of TCP's
+	 * options only TCP_ULP can be cut (TCP_NODELAY and the like go by).
+	 */
+	if (level != SOL_IP && level != SOL_IPV6 && !(level == SOL_TCP && optname == TCP_ULP))
 		return 0;
 	sk = BPF_CORE_READ(sock, sk);
 	if (canary_armed()) {
@@ -1147,7 +1319,12 @@ static __always_inline int guard_setsockopt(struct socket *sock, int level, int 
 	}
 	key.level = level;
 	key.optname = optname;
-	action = bpf_map_lookup_elem(&userns_sockopt, &key);
+	action = bpf_map_lookup_elem(&sockopt_rules, &key);
+	if (!action || *action == GA_NONE) {
+		/* Not cut for everyone; maybe inside user namespaces. */
+		action = bpf_map_lookup_elem(&userns_sockopt, &key);
+		reason = GR_USERNS;
+	}
 	if (!action || *action == GA_NONE)
 		return 0;
 	caller_load(&c);
@@ -1160,15 +1337,20 @@ static __always_inline int guard_setsockopt(struct socket *sock, int level, int 
 	 * outside too, so a socket handed out of the namespace (SCM_RIGHTS)
 	 * could be configured from the initial one.
 	 */
-	if (BPF_CORE_READ(sk, __sk_common.skc_net.net, user_ns, level) == 0)
+	if (reason == GR_USERNS && BPF_CORE_READ(sk, __sk_common.skc_net.net, user_ns, level) == 0)
 		return 0;
 
+	/* Allow rules name the option ("tcp-ulp", "xtables") or none. */
+	if (level == SOL_TCP)
+		__builtin_memcpy(option.c, "tcp-ulp", 8);
+	else
+		__builtin_memcpy(option.c, "xtables", 8);
 	identity_load(&id);
-	allowed = allowlisted(GH_SOCKET_SETSOCKOPT, 0, 0, &none, &id);
-	if (!already_reported(GH_SOCKET_SETSOCKOPT, *action, allowed, GR_USERNS, &id, family, level,
+	allowed = allowlisted(GH_SOCKET_SETSOCKOPT, 0, 0, &option, &id);
+	if (!already_reported(GH_SOCKET_SETSOCKOPT, *action, allowed, reason, &id, family, level,
 			      optname, 0))
 		sockopt_event(&c, &id, GE_DECISION, tier, *action, allowed, family, level, optname,
-			      GR_USERNS);
+			      reason);
 	return verdict(*action == GA_DENY && !allowed);
 }
 

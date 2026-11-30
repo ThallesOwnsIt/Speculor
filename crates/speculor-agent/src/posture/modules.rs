@@ -221,66 +221,6 @@ pub fn normalize(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// A group of modules that share an attack surface.
-#[derive(Debug, Clone, Copy)]
-pub struct RiskyFamily {
-    pub slug: &'static str,
-    pub title: &'static str,
-    pub modules: &'static [&'static str],
-    pub high: bool,
-    pub why: &'static str,
-}
-
-/// Rarely needed on servers and with a record of privilege-escalation bugs.
-/// First pass, to be reviewed together with the shield catalog.
-pub const RISKY_FAMILIES: &[RiskyFamily] = &[
-    RiskyFamily {
-        slug: "af_alg",
-        title: "AF_ALG crypto sockets",
-        modules: &["af_alg", "algif_aead", "algif_skcipher", "algif_hash"],
-        high: true,
-        why: "Any user can open AF_ALG sockets, which autoload these modules. Copy Fail (CVE-2026-31431) writes to the page cache through algif_aead.",
-    },
-    RiskyFamily {
-        slug: "nf_tables",
-        title: "nf_tables",
-        modules: &["nf_tables"],
-        high: true,
-        why: "Reachable without privileges through user namespaces; source of a long series of LPEs, including CVE-2024-1086 (used by ransomware).",
-    },
-    RiskyFamily {
-        slug: "rare_protocols",
-        title: "Rare network protocols",
-        modules: &["sctp", "dccp", "tipc", "rds", "can_bcm"],
-        high: false,
-        why: "Protocols rarely used on servers, autoloaded by any user's socket() call, with known LPEs (e.g. CVE-2017-6074 in DCCP, CVE-2021-43267 in TIPC, CVE-2010-3904 in RDS, CVE-2021-3609 in CAN BCM).",
-    },
-    RiskyFamily {
-        slug: "legacy_protocols",
-        title: "Legacy radio and network protocols",
-        modules: &["ax25", "netrom", "rose", "x25", "appletalk"],
-        high: false,
-        why: "Obsolete protocol stacks with recurring use-after-free bugs and no place on a server.",
-    },
-    RiskyFamily {
-        slug: "n_hdlc",
-        title: "HDLC line discipline",
-        modules: &["n_hdlc"],
-        high: false,
-        why: "Selectable by any user with a terminal; CVE-2017-2636 gave local root.",
-    },
-];
-
-/// States of every module in a family.
-/// `None` for a module means its state is unknown (module tree missing and
-/// the module not loaded).
-pub fn family_states(
-    inv: &Inventory,
-    family: &RiskyFamily,
-) -> Vec<(&'static str, Option<ModuleState>)> {
-    family.modules.iter().map(|m| (*m, inv.state(m))).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,8 +11,8 @@ use speculor_bpf::guard::{Hook, MAX_FAMILY};
 use super::names::{self, family_name};
 use super::{Candidate, EVERYDAY_FAMILIES, Learner, Operation, Session};
 use crate::policy::{
-    Cut, Families, KernelApproval, UsernsOp, default_userns_inside, render_cut, render_kernel,
-    render_spec,
+    Cut, Families, KernelApproval, SocketOption, UsernsOp, default_userns_inside, render_cut,
+    render_kernel, render_spec,
 };
 
 fn who(c: &Candidate, users: &HashMap<u32, String>) -> String {
@@ -122,7 +122,7 @@ pub fn toml(learner: &Learner, session: &Session) -> String {
         learner,
         session,
         &cut,
-        &broken_inside(&candidates, cut.userns),
+        &broken_inside(&candidates, &cut),
         &users,
     ));
     let mut current = None;
@@ -259,6 +259,11 @@ pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
             }
             v
         },
+        socket_options: if has(Hook::SocketSetsockopt) {
+            SocketOption::ALL.to_vec()
+        } else {
+            Vec::new()
+        },
         module_autoload: has(Hook::KernelModuleRequest),
         risky_modules: Vec::new(),
         blocked_modules: Vec::new(),
@@ -267,13 +272,18 @@ pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
     }
 }
 
-/// Candidates for operations cut inside user namespaces that are written
-/// disabled: as written, `enforce` denies these programs.
-fn broken_inside(candidates: &[Candidate], creation_cut: bool) -> Vec<&Candidate> {
+/// Candidates for operations the learned policy cuts inside user
+/// namespaces that are written disabled: as written, `enforce` denies these
+/// programs. Operations it leaves open (overlay where one was mounted,
+/// anything not cut by default) break nothing.
+fn broken_inside<'a>(candidates: &'a [Candidate], cut: &Cut) -> Vec<&'a Candidate> {
     candidates
         .iter()
         .filter(|c| {
-            Operation::of_spec(&c.spec).in_userns && c.disabled_because(creation_cut).is_some()
+            let op = Operation::of_spec(&c.spec);
+            op.in_userns
+                && crate::policy::inside_cuts(&cut.userns_inside, &op)
+                && c.disabled_because(cut.userns).is_some()
         })
         .collect()
 }
@@ -287,9 +297,10 @@ fn broken_warning(broken: &[&Candidate], users: &HashMap<u32, String>) -> Vec<St
         "!!! WARNING: AS WRITTEN, `speculor enforce` WILL BREAK THESE PROGRAMS !!!".into(),
         BANNER.to_string(),
         "While learning, they used an operation that userns_inside cuts inside user".into(),
-        "namespaces (nf_tables configuration, by default). They are usually containers".into(),
-        "that run their own firewall: rootless Docker or podman, LXD or Incus".into(),
-        "unprivileged containers, Kubernetes pods with user namespaces.".into(),
+        "namespaces (by default: netfilter, IPsec and traffic control configuration).".into(),
+        "They are usually containers that run their own firewall, VPN or traffic".into(),
+        "shaping: rootless Docker or podman, LXD or Incus unprivileged containers,".into(),
+        "Kubernetes pods with user namespaces.".into(),
         String::new(),
     ];
     for c in broken {
@@ -515,7 +526,7 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
     for (hook, why) in &session.unverified {
         let _ = writeln!(s, "WARNING: {} failed its self-test: {why}", hook.name());
     }
-    let broken = broken_inside(&candidates, cut.userns);
+    let broken = broken_inside(&candidates, &cut);
     if !broken.is_empty() {
         let _ = writeln!(s);
         for line in broken_warning(&broken, &users) {

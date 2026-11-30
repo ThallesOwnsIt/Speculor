@@ -181,6 +181,9 @@ pub fn config_flag(config: Option<&KernelConfig>, name: &str) -> Option<bool> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Distro {
     pub id: Option<String>,
+    /// Distributions this one derives from (`ID_LIKE`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_like: Option<String>,
     pub version_id: Option<String>,
     pub pretty_name: Option<String>,
 }
@@ -206,6 +209,7 @@ impl Distro {
                 .to_string();
             match key {
                 "ID" => d.id = Some(value),
+                "ID_LIKE" => d.id_like = Some(value),
                 "VERSION_ID" => d.version_id = Some(value),
                 "PRETTY_NAME" => d.pretty_name = Some(value),
                 _ => {}

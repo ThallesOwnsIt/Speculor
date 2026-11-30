@@ -208,10 +208,19 @@ fn policy_check(file: &Path) -> ExitCode {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let options = if c.socket_options.is_empty() {
+                "none".to_string()
+            } else {
+                c.socket_options
+                    .iter()
+                    .map(|o| o.describe())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             header += &format!(
                 "cut: {} socket families, userns creation {}, inside user namespaces {inside}, \
-                 module autoload {} ({} risky patterns), {} blocked modules, module integrity {}, \
-                 executor {}\n",
+                 socket options {options}, module autoload {} ({} risky patterns), {} blocked \
+                 modules, module integrity {}, executor {}\n",
                 c.socket_families.resolve().len(),
                 c.userns,
                 c.module_autoload,

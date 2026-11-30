@@ -2,6 +2,8 @@
 # P9 (ADR 0006), as root inside a virtme-ng VM: the cut on creating user
 # namespaces, the operations cut inside them (netfilter over netlink and over
 # setsockopt, i.e. x_tables, including a socket handed out of the namespace;
+# IPsec over netlink; and TCP upper-layer protocols, kTLS, cut for everyone,
+# ADR 0008;
 # mounts of filesystems only the host can mount, cgroup v1 and overlay,
 # including a mount context handed out), learning's hybrid choices, and the
 # operator's controls:
@@ -66,10 +68,17 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   expect allow $nobody me/app --child-userns-fsconfig overlay lowerdir /tmp
   expect allow $nobody me/app --child-fsconfig-handoff ext4 errors continue
 
+  expect allow $nobody me/app --child-tcp-ulp
+  expect allow $nobody me/app --child-userns-socket 16 3 6
+  # Traffic control over rtnetlink: root of a user namespace configures the
+  # network it owns.
+  expect allow $nobody me/app --child-userns-tc
+
   cat > "$w/policy.toml" <<EOF
 [cut]
 userns = true
-userns_inside = ["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup", "fs-overlay"]
+userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup", "fs-overlay"]
+socket_options = ["tcp-ulp"]
 EOF
   "$speculor" enforce --policy "$w/policy.toml" > "$log" 2>&1 &
   sp=$!
@@ -121,6 +130,25 @@ EOF
   settle
   check "x_tables denial explains itself" grep -q 'DENY  socket_setsockopt IPT_SO_SET_REPLACE (x_tables) on a network owned by a user namespace .*cut inside user namespaces, no allow rule' "$log"
   check "x_tables hint says how to allow" grep -q "hint: $w/me/app tried to configure x_tables" "$log"
+  echo "== IPsec over netlink inside user namespaces"
+  expect deny  $nobody me/app --child-userns-socket 16 3 6
+  expect allow me/app --child-socket 16 3 6
+  echo "== traffic control (rtnetlink) inside user namespaces"
+  expect deny  $nobody me/app --child-userns-tc
+  expect deny  $nobody me/app --child-userns-tc-batch
+  expect deny  $nobody me/app --child-userns-tc-flood
+  expect allow $nobody me/app --child-userns-rtnl
+  expect allow me/app --child-tc
+  settle
+  check "tc denial explains itself" grep -q 'DENY  netlink_send RTM_NEWQDISC (traffic control) on a network owned by a user namespace .*cut inside user namespaces, no allow rule' "$log"
+  check "a batch longer than the program walks is refused whole" grep -q 'DENY  netlink_send a batch of more than 64 messages (traffic control)' "$log"
+  check "tc hint says how to allow" grep -q "hint: $w/me/app tried to change traffic control.*net-sched" "$log"
+  echo "== TCP upper-layer protocols (kTLS), cut for everyone"
+  expect deny  $nobody me/app --child-tcp-ulp
+  expect deny  me/app --child-tcp-ulp
+  settle
+  check "TCP_ULP denial explains itself" grep -q 'DENY  socket_setsockopt TCP_ULP (kTLS, ESP over TCP, SMC)  '"$w"'/me/app uid 65534.*\[no allow rule\]' "$log"
+  check "TCP_ULP hint says how to allow" grep -q "hint: $w/me/app tried to attach a TCP upper-layer protocol.*socket_options" "$log"
   echo "== mounts inside user namespaces"
   # The hook's default is -ENOPARAM; a wrong return would make the kernel
   # treat every parameter as taken by the LSM and drop it silently. A host
@@ -142,7 +170,7 @@ EOF
   check "overlay hint says how to allow" grep -q "hint: $w/me/app mounted overlay inside a user namespace.*fs-overlay" "$log"
   check "inside denial explains itself" grep -q 'DENY  socket_create AF_NETLINK/NETLINK_NETFILTER (16/12) inside a user namespace .*cut inside user namespaces, no allow rule' "$log"
   check "inside hint says how to allow" grep -q "hint: $w/me/app asked for AF_NETLINK/NETLINK_NETFILTER (16/12) inside a user namespace.*userns_inside" "$log"
-  check "hints are not repeated" test "$(grep -c "hint: $w/me/app asked for" "$log")" = 1
+  check "hints are not repeated" test "$(grep -c "hint: $w/me/app asked for AF_NETLINK/NETLINK_NETFILTER" "$log")" = 1
 
   if [[ $creation == yes ]]; then
     echo "== SIGUSR2: cut creation again"
@@ -155,7 +183,13 @@ EOF
   cat > "$w/policy.toml" <<EOF
 [cut]
 userns = false
-userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "fs-host-only", "fs-overlay"]
+userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-overlay"]
+socket_options = ["tcp-ulp"]
+
+[[allow]]
+hook = "netlink_send"
+exe = "$w/me/app"
+euid = 65534
 
 [[allow]]
 hook = "socket_create"
@@ -170,13 +204,25 @@ exe = "$w/me/app"
 euid = 65534
 
 [[allow]]
+hook = "socket_setsockopt"
+option = "tcp-ulp"
+exe = "$w/me/other"
+euid = 0
+
+[[allow]]
 hook = "fs_context_parse_param"
 fs = "overlay"
 exe = "$w/me/app"
 euid = 65534
 EOF
   kill -HUP "$sp"; settle
-  check "reload is logged" grep -q 'policy reloaded: 3 allow rules' "$log"
+  check "reload is logged" grep -q 'policy reloaded: 5 allow rules' "$log"
+  expect allow $nobody me/app --child-userns-tc
+  expect deny  $nobody me/other --child-userns-tc
+  expect allow $nobody me/app --child-tcp-ulp
+  expect deny  $nobody me/other --child-tcp-ulp
+  expect allow me/other --child-tcp-ulp
+  expect deny  me/other --child-userns-xtables
   expect allow $nobody me/app --child-userns-fsconfig overlay lowerdir /tmp
   expect deny  $nobody me/other --child-userns-fsconfig overlay lowerdir /tmp
   expect allow $nobody me/app --child-userns-fsconfig cgroup name speculortest
@@ -209,6 +255,10 @@ EOF
     "$speculor" learn --duration 30 --out "$w/$name.toml" > "$w/$name.txt" 2> "$w/$name.err" &
     local l=$!
     for _ in $(seq 1 160); do grep -q 'auditing now' "$w/$name.err" 2>/dev/null && break; sleep 0.25; done
+    if ! grep -q 'auditing now' "$w/$name.err" 2>/dev/null; then
+      echo "  learn $name did not start auditing in 40 s; its stderr:"
+      sed 's/^/  | /' "$w/$name.err" | tail -20
+    fi
     "$@" >/dev/null 2>&1
     sleep 1; kill -INT "$l"; wait "$l"
   }
@@ -216,7 +266,8 @@ EOF
     echo "== learn on a quiet host: creation cut, with the warning"
     learn quiet true
     check "quiet: userns = true" grep -q '^userns = true' "$w/quiet.toml"
-    check "quiet: default inside cuts and overlay (unused)" grep -q '^userns_inside = \["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup", "fs-overlay"\]' "$w/quiet.toml"
+    check "quiet: default inside cuts and overlay (unused)" grep -q '^userns_inside = \["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup", "fs-overlay"\]' "$w/quiet.toml"
+    check "quiet: TCP upper-layer protocols cut" grep -q '^socket_options = \["tcp-ulp"\]' "$w/quiet.toml"
     check "quiet: explicit warning in the file" grep -q 'WARNING: CREATING USER NAMESPACES WILL BE DENIED' "$w/quiet.toml"
     check "quiet: warning in the summary" grep -q 'CUTS creating them' "$w/quiet.txt"
 
@@ -232,9 +283,10 @@ EOF
 
   echo "== learn with an overlay mounted inside a user namespace (rootless containers)"
   learn overlay $nobody me/app --child-userns-fsconfig overlay lowerdir /tmp
-  check "overlay: left out of the cut" grep -q '^userns_inside = \["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup"\]' "$w/overlay.toml"
+  check "overlay: left out of the cut" grep -q '^userns_inside = \["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup"\]' "$w/overlay.toml"
   check "overlay: the file says why" grep -q 'fs-overlay left out' "$w/overlay.toml"
   check "overlay: rule names the filesystem" grep -q '^# fs = "overlay"' "$w/overlay.toml"
+  check "overlay: left open, so no break warning" bash -c "! grep -q 'WILL BREAK' '$w/overlay.toml'"
 
   echo "== learn with a program configuring netfilter inside a user namespace"
   learn breaks sh -c "for i in 1 2 3 4 5; do $nobody me/app --child-userns-socket 16 3 12; done; $nobody me/app --child-userns-xtables"
@@ -246,6 +298,16 @@ EOF
   check "breaks: x_tables named too" grep -q "  $w/me/app for uid 65534 (nobody): socket_setsockopt x_tables configuration on a network owned by a user namespace" "$w/breaks.toml"
   check "breaks: x_tables rule written disabled" grep -q '^# hook = "socket_setsockopt"' "$w/breaks.toml"
   check "breaks: warning in the summary" grep -q 'WILL BREAK THESE PROGRAMS' "$w/breaks.txt"
+  echo "== learn with a program changing traffic control inside a user namespace"
+  learn tc $nobody me/app --child-userns-tc
+  check "tc: seen, its rule written disabled" grep -q '^# hook = "netlink_send"' "$w/tc.toml"
+  check "tc: cut by default, so the program is in the break warning" bash -c \
+    "grep -q '^userns_inside = .*net-sched' '$w/tc.toml' && grep -q 'WILL BREAK' '$w/tc.toml' && grep -q 'netlink_send traffic control configuration' '$w/tc.toml'"
+  echo "== learn with a program attaching kTLS (a host service, not a container)"
+  learn ulp $nobody me/app --child-tcp-ulp
+  check "ulp: the cut stays" grep -q '^socket_options = \["tcp-ulp"\]' "$w/ulp.toml"
+  check "ulp: the program gets an enabled rule naming the option" grep -q '^option = "tcp-ulp"' "$w/ulp.toml"
+  check "ulp: no container warning" bash -c "! grep -q 'WILL BREAK' '$w/ulp.toml'"
   echo "== learned file with the warnings (excerpt)"
   sed -n '/==== What/,/^\[cut\]/p' "$w/breaks.toml" | sed 's/^/  | /'
   echo "== enforce log"

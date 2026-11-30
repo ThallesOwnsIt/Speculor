@@ -1,5 +1,6 @@
-//! Exposure checks: reachable kernel attack surface and fixes that are
-//! installed but not running.
+//! Exposure checks: kernel settings that open attack surface, and fixes
+//! that are installed but not running. Surfaces themselves (socket
+//! families, modules, user namespace operations) are ranked in `risk`.
 //!
 //! Severities and the module list are a first pass, to be reviewed together
 //! with the shield catalog.
@@ -7,7 +8,6 @@
 use serde::Serialize;
 
 use super::kernel::{KernelConfig, cmdline_param, compare_release, config_flag};
-use super::modules::{self, Inventory, RISKY_FAMILIES};
 use super::sysroot::SysRoot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -71,7 +71,7 @@ pub struct Context<'a> {
     pub cmdline: &'a str,
 }
 
-pub fn check_all(cx: &Context<'_>, inventory: &Inventory) -> Vec<Finding> {
+pub fn check_all(cx: &Context<'_>) -> Vec<Finding> {
     let mut findings = vec![
         reboot_pending(cx),
         user_namespaces(cx),
@@ -79,7 +79,6 @@ pub fn check_all(cx: &Context<'_>, inventory: &Inventory) -> Vec<Finding> {
         unprivileged_bpf(cx),
         userfaultfd(cx),
     ];
-    findings.extend(risky_modules(inventory));
     findings.extend([
         kptr_restrict(cx),
         dmesg_restrict(cx),
@@ -296,65 +295,6 @@ fn userfaultfd(cx: &Context<'_>) -> Finding {
     D.finish(status, evidence)
 }
 
-fn risky_modules(inv: &Inventory) -> Vec<Finding> {
-    RISKY_FAMILIES
-        .iter()
-        .filter_map(|family| {
-            let mitigations = vec![
-                "T1/T1b: deny the module request or socket family outside an allowlist".to_string(),
-                "T2: deny socket() with this family outside an allowlist".to_string(),
-                format!(
-                    "T3: `install <module> /bin/false` in /etc/modprobe.d for {} (unload if loaded; impossible for built-in code)",
-                    family.modules.join(", ")
-                ),
-            ];
-            let id = format!("kernel.module.{}", family.slug);
-            let severity = if family.high {
-                Severity::High
-            } else {
-                Severity::Medium
-            };
-            let states = modules::family_states(inv, family);
-            let any_unknown = states.iter().any(|(_, s)| s.is_none());
-            let present: Vec<(&str, modules::ModuleState)> = states
-                .iter()
-                .filter_map(|(m, s)| s.map(|s| (*m, s)))
-                .filter(|(_, s)| *s != modules::ModuleState::Absent)
-                .collect();
-            let mut evidence: Vec<String> = present
-                .iter()
-                .map(|(m, s)| format!("{m}: {}", s.label()))
-                .collect();
-            if any_unknown {
-                evidence.push(
-                    "module directory of the running kernel not found; modules not loaded are unknown"
-                        .into(),
-                );
-            }
-            // A loaded or built-in module is a certain exposure even when the
-            // module tree is gone; otherwise missing data means unknown.
-            let status = if present.iter().any(|(_, s)| s.reachable()) {
-                Status::Exposed
-            } else if any_unknown {
-                Status::Unknown
-            } else if present.is_empty() {
-                return None;
-            } else {
-                Status::Ok
-            };
-            Some(Finding {
-                id,
-                severity,
-                status,
-                title: family.title.to_string(),
-                evidence,
-                why: family.why.to_string(),
-                mitigations,
-            })
-        })
-        .collect()
-}
-
 fn kptr_restrict(cx: &Context<'_>) -> Finding {
     const D: Draft = Draft {
         id: "kernel.kptr_restrict",
@@ -475,8 +415,7 @@ mod tests {
             arch: "x86_64",
             cmdline: "ro quiet",
         };
-        let inv = Inventory::load(&root, release);
-        check_all(&cx, &inv)
+        check_all(&cx)
     }
 
     fn get<'a>(findings: &'a [Finding], id: &str) -> &'a Finding {
@@ -574,49 +513,6 @@ mod tests {
             get(&check(&old_kernel, "5.15.0", Some(&off)), "kernel.io_uring").status,
             Status::Ok
         );
-    }
-
-    #[test]
-    fn risky_module_family_findings() {
-        let rel = "6.8.0-45-generic";
-        let fake = FakeRoot::new()
-            .file(
-                &format!("lib/modules/{rel}/modules.dep"),
-                "kernel/crypto/af_alg.ko.zst:\nkernel/crypto/algif_aead.ko.zst:\nkernel/net/dccp/dccp.ko.zst:\n",
-            )
-            .file("etc/modprobe.d/off.conf", "install dccp /bin/false\n");
-        let f = check(&fake, rel, None);
-        let alg = get(&f, "kernel.module.af_alg");
-        assert_eq!(alg.status, Status::Exposed);
-        assert_eq!(alg.severity, Severity::High);
-        assert!(
-            alg.evidence
-                .contains(&"algif_aead: loadable on demand".to_string())
-        );
-        assert_eq!(get(&f, "kernel.module.rare_protocols").status, Status::Ok);
-        assert!(
-            !f.iter().any(|x| x.id == "kernel.module.legacy_protocols"),
-            "absent families are omitted"
-        );
-    }
-
-    #[test]
-    fn missing_module_tree_makes_module_checks_unknown() {
-        let fake = FakeRoot::new().dir("lib/modules/7.3.5-arch1-1");
-        let f = check(&fake, "7.3.4-arch1-2", None);
-        assert_eq!(get(&f, "kernel.module.af_alg").status, Status::Unknown);
-    }
-
-    #[test]
-    fn loaded_module_is_exposed_even_without_module_tree() {
-        let fake = FakeRoot::new().dir("lib/modules/7.3.5-arch1-1").file(
-            "proc/modules",
-            "algif_aead 16384 0 - Live 0x0000000000000000\n",
-        );
-        let f = check(&fake, "7.3.4-arch1-2", None);
-        let alg = get(&f, "kernel.module.af_alg");
-        assert_eq!(alg.status, Status::Exposed);
-        assert!(alg.evidence.iter().any(|e| e == "algif_aead: loaded"));
     }
 
     #[test]

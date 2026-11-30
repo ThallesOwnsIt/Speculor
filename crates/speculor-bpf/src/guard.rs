@@ -59,10 +59,13 @@ pub enum Hook {
     SocketSetsockopt,
     /// Mount parameters, for a mount set up from a user namespace (ADR 0006).
     FsContextParseParam,
+    /// Netlink messages: traffic control configuration on a network owned by
+    /// a user namespace (ADR 0008).
+    NetlinkSend,
 }
 
 impl Hook {
-    pub const ALL: [Hook; 7] = [
+    pub const ALL: [Hook; 8] = [
         Hook::SocketCreate,
         Hook::UsernsCreate,
         Hook::KernelModuleRequest,
@@ -70,6 +73,7 @@ impl Hook {
         Hook::BprmCheck,
         Hook::SocketSetsockopt,
         Hook::FsContextParseParam,
+        Hook::NetlinkSend,
     ];
 
     pub fn name(self) -> &'static str {
@@ -81,6 +85,7 @@ impl Hook {
             Hook::BprmCheck => "bprm_check_security",
             Hook::SocketSetsockopt => "socket_setsockopt",
             Hook::FsContextParseParam => "fs_context_parse_param",
+            Hook::NetlinkSend => "netlink_send",
         }
     }
 
@@ -93,6 +98,7 @@ impl Hook {
                 | Hook::KernelModuleRequest
                 | Hook::SocketSetsockopt
                 | Hook::FsContextParseParam
+                | Hook::NetlinkSend
         )
     }
 
@@ -105,6 +111,7 @@ impl Hook {
             Hook::BprmCheck => 5,
             Hook::SocketSetsockopt => 6,
             Hook::FsContextParseParam => 7,
+            Hook::NetlinkSend => 8,
         }
     }
 
@@ -129,6 +136,8 @@ impl Hook {
             (Hook::SocketSetsockopt, Tier::T1b) => "security_socket_setsockopt",
             (Hook::FsContextParseParam, Tier::T1) => "bpf_lsm_fs_context_parse_param",
             (Hook::FsContextParseParam, Tier::T1b) => "security_fs_context_parse_param",
+            (Hook::NetlinkSend, Tier::T1) => "bpf_lsm_netlink_send",
+            (Hook::NetlinkSend, Tier::T1b) => "security_netlink_send",
         }
     }
 
@@ -260,6 +269,14 @@ pub const USERNS_INSIDE_MAX: usize = 64;
 pub const USERNS_SOCKOPT_MAX: usize = 32;
 /// Entries the `userns_fs` map holds.
 pub const USERNS_FS_MAX: usize = 32;
+/// Entries the `sockopt_rules` map holds.
+pub const SOCKOPT_RULES_MAX: usize = 16;
+/// `SOL_TCP` and `TCP_ULP`: attaching a TCP upper-layer protocol (kTLS,
+/// ESP over TCP, SMC).
+pub const TCP_ULP: (i32, i32) = (6, 31);
+/// The names a `socket_setsockopt` allow rule can give its option: what the
+/// program names `TCP_ULP` and the x_tables options (`guard.bpf.c`).
+pub const SOCKOPT_NAMES: [&str; 2] = ["tcp-ulp", "xtables"];
 
 /// Origin classes of the request matrix (ADR 0005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -524,6 +541,7 @@ impl GuardEvent {
                     | Hook::UsernsCreate
                     | Hook::SocketSetsockopt
                     | Hook::FsContextParseParam
+                    | Hook::NetlinkSend
             )
         {
             return None;
@@ -614,7 +632,9 @@ pub struct AllowRule {
     /// `socket_create`: the protocol allowed; `None` = any protocol of the
     /// family.
     pub protocol: Option<i32>,
-    /// `kernel_module_request`: the module name allowed; `None` = any.
+    /// `kernel_module_request`: the module name allowed; `fs_context_parse_param`:
+    /// the filesystem type; `socket_setsockopt`: the option ([`SOCKOPT_NAMES`]).
+    /// `None` = any.
     pub module: Option<String>,
     pub exe: Option<identity::ExeKey>,
     pub cgroup_id: Option<u64>,
@@ -654,21 +674,35 @@ impl AllowRule {
             }
             Hook::SocketSetsockopt if self.family.is_some() => {
                 return Err(
-                    "socket_setsockopt rules take no address family: they cover the options \
-                     cut inside user namespaces"
+                    "socket_setsockopt rules take no address family: they name the option, \
+                     \"tcp-ulp\" or \"xtables\", or none for both"
                         .into(),
                 );
+            }
+            Hook::NetlinkSend if self.family.is_some() => {
+                return Err("netlink_send rules take no address family".into());
+            }
+            Hook::SocketSetsockopt => {
+                if let Some(o) = &self.module
+                    && !SOCKOPT_NAMES.contains(&o.as_str())
+                {
+                    return Err(format!(
+                        "socket_setsockopt rules name the option \"tcp-ulp\" or \"xtables\", \
+                         not {o:?}"
+                    ));
+                }
             }
             _ => {}
         }
         if self.module.is_some()
             && !matches!(
                 self.hook,
-                Hook::KernelModuleRequest | Hook::FsContextParseParam
+                Hook::KernelModuleRequest | Hook::FsContextParseParam | Hook::SocketSetsockopt
             )
         {
-            return Err("only kernel_module_request rules take a module name, and \
-                 fs_context_parse_param rules a filesystem type"
+            return Err("only kernel_module_request rules take a module name, \
+                 fs_context_parse_param rules a filesystem type and socket_setsockopt rules \
+                 an option"
                 .into());
         }
         if self.protocol.is_some() && self.hook != Hook::SocketCreate {
@@ -887,6 +921,9 @@ impl Guard {
             let f = tier_of(Hook::FsContextParseParam);
             p.t1_fs_param.set_autoload(f == Some(Tier::T1));
             p.t1b_fs_param.set_autoload(f == Some(Tier::T1b));
+            let n = tier_of(Hook::NetlinkSend);
+            p.t1_netlink_send.set_autoload(n == Some(Tier::T1));
+            p.t1b_netlink_send.set_autoload(n == Some(Tier::T1b));
         }
         let skel = open.load()?;
 
@@ -910,6 +947,8 @@ impl Guard {
                 (Hook::SocketSetsockopt, Tier::T1b) => p.t1b_socket_setsockopt.attach_trace(),
                 (Hook::FsContextParseParam, Tier::T1) => p.t1_fs_param.attach_lsm(),
                 (Hook::FsContextParseParam, Tier::T1b) => p.t1b_fs_param.attach_trace(),
+                (Hook::NetlinkSend, Tier::T1) => p.t1_netlink_send.attach_lsm(),
+                (Hook::NetlinkSend, Tier::T1b) => p.t1b_netlink_send.attach_trace(),
             }?;
             links.push((hook, tier, link));
         }
@@ -1051,26 +1090,32 @@ impl Guard {
             )
             .into());
         }
-        let wanted: Vec<Vec<u8>> = if action == Action::None {
-            Vec::new()
-        } else {
-            opts.iter()
-                .map(|(level, name)| {
-                    let mut k = level.to_ne_bytes().to_vec();
-                    k.extend_from_slice(&name.to_ne_bytes());
-                    k
-                })
-                .collect()
-        };
-        let map = &self.skel.maps.userns_sockopt;
-        let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
-        for k in &wanted {
-            map.update(k, &[action as u8], MapFlags::ANY)?;
+        replace_sockopts(&self.skel.maps.userns_sockopt, opts, action)
+    }
+
+    /// Cuts traffic control configuration (rtnetlink qdisc, class, filter,
+    /// action and chain changes) on networks owned by a user namespace, or
+    /// stops cutting it ([`Action::None`]).
+    pub fn set_netsched(&self, action: Action) -> libbpf_rs::Result<()> {
+        self.skel
+            .maps
+            .netsched_cut
+            .update(&0u32.to_ne_bytes(), &[action as u8], MapFlags::ANY)
+    }
+
+    /// Replaces the socket options cut for everyone, as `(level, optname)`:
+    /// today only `(SOL_TCP, TCP_ULP)` reaches the program (the hook lets
+    /// every other TCP option through before any lookup). An empty list, or
+    /// [`Action::None`], cuts nothing.
+    pub fn set_sockopt_rules(&self, opts: &[(i32, i32)], action: Action) -> libbpf_rs::Result<()> {
+        if opts.len() > SOCKOPT_RULES_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("more than {SOCKOPT_RULES_MAX} socket options cut for everyone"),
+            )
+            .into());
         }
-        for k in stale {
-            map.delete(&k)?;
-        }
-        Ok(())
+        replace_sockopts(&self.skel.maps.sockopt_rules, opts, action)
     }
 
     /// Replaces the socket operations cut for callers inside a user
@@ -1381,6 +1426,7 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
         Hook::SocketSetsockopt => std::net::UdpSocket::bind(("127.0.0.1", 0))
             .and_then(|s| s.set_ttl(64))
             .map_err(|e| format!("cannot set IP_TTL on a UDP socket: {e}")),
+        Hook::NetlinkSend => netlink_noop(),
         Hook::KernelModuleRequest => fsopen_missing_filesystem(),
         Hook::KernelReadFile => finit_module_not_a_module(),
         Hook::BprmCheck => {
@@ -1433,6 +1479,49 @@ fn fsopen_missing_filesystem() -> Result<(), String> {
         return Err(
             "a filesystem called speculorcanary exists; cannot exercise module requests".into(),
         );
+    }
+    Ok(())
+}
+
+/// Sends an NLMSG_NOOP on a NETLINK_ROUTE socket: the kernel ignores it.
+#[allow(unsafe_code)]
+fn netlink_noop() -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: plain syscalls on a descriptor this function owns.
+    unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        );
+        if fd < 0 {
+            return Err(format!(
+                "cannot open a NETLINK_ROUTE socket: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        // struct nlmsghdr: length 16, type NLMSG_NOOP, flags NLM_F_REQUEST.
+        let mut msg = [0u8; 16];
+        msg[0..4].copy_from_slice(&16u32.to_ne_bytes());
+        msg[4..6].copy_from_slice(&1u16.to_ne_bytes());
+        msg[6..8].copy_from_slice(&1u16.to_ne_bytes());
+        let mut dst: libc::sockaddr_nl = std::mem::zeroed();
+        dst.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let sent = libc::sendto(
+            fd.as_raw_fd(),
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            (&raw const dst).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        );
+        if sent < 0 {
+            return Err(format!(
+                "cannot send on a NETLINK_ROUTE socket: {}",
+                io::Error::last_os_error()
+            ));
+        }
     }
     Ok(())
 }
@@ -1513,6 +1602,9 @@ fn is_capable() -> bool {
 pub enum ProbeOutcome {
     /// The attach target does not exist in this kernel.
     NotInKernel,
+    /// T1 not tried: the BPF LSM is not in the kernel's active LSM list, so
+    /// its programs would attach and never run.
+    LsmInactive,
     LoadFailed(String),
     /// Loaded and attached, but the canary never arrived.
     Silent,
@@ -1525,12 +1617,50 @@ impl ProbeOutcome {
     pub fn summary(&self) -> String {
         match self {
             ProbeOutcome::NotInKernel => "not in this kernel".into(),
+            ProbeOutcome::LsmInactive => "skipped: bpf is not an active LSM".into(),
             ProbeOutcome::LoadFailed(e) => format!("load or attach failed: {e}"),
             ProbeOutcome::Silent => "attached but never fired".into(),
             ProbeOutcome::TriggerFailed(r) => format!("inconclusive: {r}"),
             ProbeOutcome::Works => "works".into(),
         }
     }
+}
+
+/// The kernel's active LSMs, in order.
+const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
+
+/// Whether `bpf` is in the active LSM list; `None` if the list could not be
+/// read (securityfs not mounted), in which case T1 is probed anyway.
+fn bpf_lsm_active(list: Option<&str>) -> Option<bool> {
+    list.map(|l| l.trim().split(',').any(|lsm| lsm == "bpf"))
+}
+
+/// Writes `opts` (`(level, optname)`) with `action` to a socket-option map,
+/// removing whatever else it held.
+fn replace_sockopts(
+    map: &impl MapCore,
+    opts: &[(i32, i32)],
+    action: Action,
+) -> libbpf_rs::Result<()> {
+    let wanted: Vec<Vec<u8>> = if action == Action::None {
+        Vec::new()
+    } else {
+        opts.iter()
+            .map(|(level, name)| {
+                let mut k = level.to_ne_bytes().to_vec();
+                k.extend_from_slice(&name.to_ne_bytes());
+                k
+            })
+            .collect()
+    };
+    let stale: Vec<Vec<u8>> = map.keys().filter(|k| !wanted.contains(k)).collect();
+    for k in &wanted {
+        map.update(k, &[action as u8], MapFlags::ANY)?;
+    }
+    for k in stale {
+        map.delete(&k)?;
+    }
+    Ok(())
 }
 
 /// Loads `hook` alone at `tier` and runs its self-test.
@@ -1572,13 +1702,20 @@ impl Selection {
 /// candidate is loaded alone, so one failing program cannot hide another.
 pub fn select_tiers(hooks: &[Hook]) -> Selection {
     let btf = Btf::from_vmlinux().ok();
+    let bpf_lsm = bpf_lsm_active(std::fs::read_to_string(ACTIVE_LSMS).ok().as_deref());
     let mut selection = Selection {
         chosen: Vec::new(),
         probes: Vec::new(),
     };
     for &hook in hooks {
         for tier in [Tier::T1, Tier::T1b] {
-            let outcome = probe(hook, tier, btf.as_ref());
+            // Probing a T1 that cannot fire costs the canary's whole timeout,
+            // per hook, at every start.
+            let outcome = if tier == Tier::T1 && bpf_lsm == Some(false) {
+                ProbeOutcome::LsmInactive
+            } else {
+                probe(hook, tier, btf.as_ref())
+            };
             let works = outcome == ProbeOutcome::Works;
             selection.probes.push((hook, tier, outcome));
             if works {
@@ -1593,6 +1730,20 @@ pub fn select_tiers(hooks: &[Hook]) -> Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bpf_lsm_in_the_active_list() {
+        assert_eq!(
+            bpf_lsm_active(Some("lockdown,capability,landlock,yama,apparmor\n")),
+            Some(false)
+        );
+        assert_eq!(
+            bpf_lsm_active(Some("capability,landlock,lockdown,yama,bpf")),
+            Some(true)
+        );
+        assert_eq!(bpf_lsm_active(Some("bpfx,capability")), Some(false));
+        assert_eq!(bpf_lsm_active(None), None);
+    }
 
     fn sample(kind: u8, hook: u8, tier: u8) -> Vec<u8> {
         let mut d = vec![0u8; EVENT_SIZE];

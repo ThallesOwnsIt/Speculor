@@ -237,6 +237,10 @@ fn run_forced(hook: Hook, tier: Tier, btf: Option<&libbpf_rs::btf::Btf<'_>>) -> 
             "mount parameters refused for a user namespace's mount",
             "needs a user and mount namespace, so scripts/vm-userns.sh runs it",
         ),
+        Hook::NetlinkSend => c.skip(
+            "traffic control refused on a user namespace's network",
+            "needs a user and network namespace, so scripts/vm-userns.sh runs it",
+        ),
     }
     match guard.dropped() {
         Ok(0) => {}

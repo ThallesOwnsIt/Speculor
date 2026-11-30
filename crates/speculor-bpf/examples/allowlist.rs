@@ -41,6 +41,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--child-alg") => child_alg(),
+        Some("--child-tcp-ulp") => child_tcp_ulp(),
+        Some(
+            mode @ ("--child-tc"
+            | "--child-userns-tc"
+            | "--child-userns-tc-batch"
+            | "--child-userns-tc-flood"
+            | "--child-userns-rtnl"),
+        ) => child_rtnetlink(mode),
         Some("--child-userns") => child_userns(),
         Some("--child-alg-on") => child_alg_on(args.get(2).map(Path::new)),
         Some("--child-socket") => child_socket(
@@ -110,6 +118,122 @@ fn child_alg() -> ExitCode {
         Ok(_) => ExitCode::from(OK as u8),
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => ExitCode::from(DENIED as u8),
         Err(_) => ExitCode::from(2),
+    }
+}
+
+/// Attaches the "tls" upper-layer protocol (kTLS) to a TCP socket. Only
+/// the hook answers EPERM: past it, TCP refuses an unconnected socket
+/// (ENOTCONN) or a ULP whose module is not loaded (ENOENT; it autoloads only
+/// for CAP_NET_ADMIN). Exit 1 if denied, 0 if the call got past the hook, 2
+/// if there was no socket.
+#[allow(unsafe_code)]
+fn child_tcp_ulp() -> ExitCode {
+    let Ok(s) = Socket::new(Domain::IPV4, Type::STREAM, None) else {
+        return ExitCode::from(2);
+    };
+    let name = b"tls";
+    // SAFETY: a valid socket, and a buffer of the length given.
+    let r = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&s),
+            libc::SOL_TCP,
+            libc::TCP_ULP,
+            name.as_ptr().cast(),
+            name.len() as libc::socklen_t,
+        )
+    };
+    if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        ExitCode::from(DENIED as u8)
+    } else {
+        ExitCode::from(OK as u8)
+    }
+}
+
+/// One netlink message: header, then `body`, padded to 4 bytes.
+fn nlmsg(kind: u16, flags: u16, body: &[u8]) -> Vec<u8> {
+    let len = 16 + body.len();
+    let mut m = Vec::with_capacity(len.next_multiple_of(4));
+    m.extend_from_slice(&(len as u32).to_ne_bytes());
+    m.extend_from_slice(&kind.to_ne_bytes());
+    m.extend_from_slice(&flags.to_ne_bytes());
+    m.extend_from_slice(&1u32.to_ne_bytes()); // sequence
+    m.extend_from_slice(&0u32.to_ne_bytes()); // port id
+    m.extend_from_slice(body);
+    m.resize(len.next_multiple_of(4), 0);
+    m
+}
+
+/// A traffic control message on `lo` (ifindex 1): RTM_NEWQDISC adds a root
+/// pfifo, RTM_DELQDISC removes the root qdisc.
+fn qdisc_msg(kind: u16) -> Vec<u8> {
+    const REQUEST: u16 = 1;
+    const ACK: u16 = 4;
+    const EXCL: u16 = 0x200;
+    const CREATE: u16 = 0x400;
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0, 0, 0, 0]); // family AF_UNSPEC, padding
+    body.extend_from_slice(&1i32.to_ne_bytes()); // ifindex: lo
+    body.extend_from_slice(&0x0001_0000u32.to_ne_bytes()); // handle 1:
+    body.extend_from_slice(&u32::MAX.to_ne_bytes()); // parent: root
+    body.extend_from_slice(&0u32.to_ne_bytes()); // info
+    // TCA_KIND "pfifo"
+    body.extend_from_slice(&10u16.to_ne_bytes());
+    body.extend_from_slice(&1u16.to_ne_bytes());
+    body.extend_from_slice(b"pfifo\0\0\0");
+    let flags = if kind == 36 {
+        REQUEST | ACK | CREATE | EXCL
+    } else {
+        REQUEST | ACK
+    };
+    nlmsg(kind, flags, &body)
+}
+
+/// rtnetlink sends. `--child-tc`: remove lo's root qdisc in this network;
+/// `--child-userns-tc`: add one inside new user and network namespaces;
+/// `-batch`: the same behind a harmless RTM_GETLINK in one send; `-flood`:
+/// 65 no-op messages in one send; `--child-userns-rtnl`: only RTM_GETLINK
+/// (what `ip link` does). Only the hook answers EPERM to the send itself
+/// (rtnetlink reports its own refusals in the reply). Exit 0 if the send
+/// went through, 1 if denied, 3 if the namespaces were refused, 2 otherwise.
+#[allow(unsafe_code)]
+fn child_rtnetlink(mode: &str) -> ExitCode {
+    if mode != "--child-tc"
+        && let Err(code) = enter_namespaces(libc::CLONE_NEWUSER | libc::CLONE_NEWNET)
+    {
+        return code;
+    }
+    let getlink = nlmsg(18, 1, &[0u8; 16]); // RTM_GETLINK, NLM_F_REQUEST, ifinfomsg
+    let msg: Vec<u8> = match mode {
+        "--child-tc" => qdisc_msg(37),
+        "--child-userns-tc" => qdisc_msg(36),
+        "--child-userns-tc-batch" => [getlink, qdisc_msg(36)].concat(),
+        "--child-userns-tc-flood" => (0..65).flat_map(|_| nlmsg(1, 1, &[])).collect(),
+        _ => getlink,
+    };
+    // SAFETY: plain syscalls on a descriptor this function owns, with
+    // buffers of the lengths given.
+    unsafe {
+        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE);
+        if fd < 0 {
+            return ExitCode::from(2);
+        }
+        let mut dst: libc::sockaddr_nl = std::mem::zeroed();
+        dst.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let sent = libc::sendto(
+            fd,
+            msg.as_ptr().cast(),
+            msg.len(),
+            0,
+            (&raw const dst).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        );
+        let err = std::io::Error::last_os_error().raw_os_error();
+        libc::close(fd);
+        match (sent, err) {
+            (n, _) if n >= 0 => ExitCode::from(OK as u8),
+            (_, Some(libc::EPERM)) => ExitCode::from(DENIED as u8),
+            _ => ExitCode::from(2),
+        }
     }
 }
 

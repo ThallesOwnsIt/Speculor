@@ -63,14 +63,27 @@ impl Operation {
                 in_userns: true,
             };
         }
-        if e.hook == Hook::SocketSetsockopt {
-            // Every x_tables option is one operation: one rule covers them.
+        if e.hook == Hook::NetlinkSend {
+            // Every traffic control message is one operation.
             return Self {
                 hook: e.hook,
                 family: None,
                 protocol: None,
                 module: None,
                 in_userns: true,
+            };
+        }
+        if e.hook == Hook::SocketSetsockopt {
+            // One operation per option name: TCP_ULP, cut for everyone, and
+            // every x_tables option, cut inside user namespaces (one rule
+            // covers them all).
+            let ulp = (e.sock_type, e.protocol) == speculor_bpf::guard::TCP_ULP;
+            return Self {
+                hook: e.hook,
+                family: None,
+                protocol: None,
+                module: Some(if ulp { "tcp-ulp" } else { "xtables" }.into()),
+                in_userns: !ulp,
             };
         }
         let in_userns = e.hook == Hook::SocketCreate && e.reason & REASON_USERNS != 0;
@@ -88,7 +101,7 @@ impl Operation {
 
     /// The operation an allow rule covers. Learning proposes a protocol
     /// only for sockets cut inside user namespaces; socket_setsockopt rules
-    /// are about user namespaces only.
+    /// are about user namespaces unless they name `tcp-ulp`.
     pub fn of_spec(spec: &AllowSpec) -> Self {
         Self {
             hook: spec.hook,
@@ -96,10 +109,10 @@ impl Operation {
             protocol: spec.protocol,
             module: spec.module.clone(),
             in_userns: spec.protocol.is_some()
-                || matches!(
-                    spec.hook,
-                    Hook::SocketSetsockopt | Hook::FsContextParseParam
-                ),
+                || spec.hook == Hook::FsContextParseParam
+                || spec.hook == Hook::NetlinkSend
+                || (spec.hook == Hook::SocketSetsockopt
+                    && spec.module.as_deref() != Some("tcp-ulp")),
         }
     }
 
@@ -119,6 +132,13 @@ impl Operation {
                 "mount {} inside a user namespace",
                 crate::policy::fs_name(t)
             ),
+            (Hook::NetlinkSend, _, _) => {
+                "netlink_send traffic control configuration on a network owned by a user namespace"
+                    .into()
+            }
+            (Hook::SocketSetsockopt, _, Some(o)) if o == "tcp-ulp" => {
+                "socket_setsockopt TCP_ULP (kTLS, ESP over TCP, SMC)".into()
+            }
             (Hook::SocketSetsockopt, _, _) => {
                 "socket_setsockopt x_tables configuration on a network owned by a user namespace"
                     .into()
@@ -920,8 +940,9 @@ pub fn audited_inside() -> Vec<crate::policy::UsernsOp> {
     v
 }
 
-/// Sets every operation a shield could cut to audit: the rare families, and
-/// inside user namespaces the operations P9 cuts there by default.
+/// Sets every operation a shield could cut to audit: the rare families,
+/// TCP upper-layer protocols, and inside user namespaces the operations P9
+/// cuts there by default.
 pub fn audit_everything(g: &Guard) -> Result<(), String> {
     for (hook, _) in g.plan() {
         let set = match hook {
@@ -934,16 +955,24 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
                         Action::Audit,
                     )
                 }),
-            Hook::SocketSetsockopt => g.set_userns_sockopt(
-                &crate::policy::inside_sockopts(&crate::policy::default_userns_inside()),
-                Action::Audit,
-            ),
+            Hook::SocketSetsockopt => g
+                .set_userns_sockopt(
+                    &crate::policy::inside_sockopts(&crate::policy::default_userns_inside()),
+                    Action::Audit,
+                )
+                .and_then(|()| {
+                    g.set_sockopt_rules(
+                        &crate::policy::option_sockopts(&crate::policy::SocketOption::ALL),
+                        Action::Audit,
+                    )
+                }),
             Hook::FsContextParseParam => {
                 let audited = audited_inside();
                 let (host_only, types) = crate::policy::inside_fs(&audited);
                 g.set_userns_fs(host_only, &types, Action::Audit)
             }
             Hook::UsernsCreate => g.set_userns(Action::Audit),
+            Hook::NetlinkSend => g.set_netsched(Action::Audit),
             Hook::KernelModuleRequest => g.set_module_default(Action::Audit),
             Hook::KernelReadFile | Hook::BprmCheck => g.set_load_policy(&LoadPolicy::AUDIT),
         };

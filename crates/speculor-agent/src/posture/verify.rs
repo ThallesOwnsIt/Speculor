@@ -39,6 +39,8 @@ pub enum Outcome {
     /// Loaded and attached, but the canary never arrived.
     Silent,
     NotInKernel,
+    /// Not tried: bpf is not an active LSM (the tier table says why).
+    Skipped,
     LoadFailed,
     /// The canary trigger failed before reaching the hook.
     Inconclusive,
@@ -50,6 +52,7 @@ impl Outcome {
             Outcome::Works => "works",
             Outcome::Silent => "attached but never fired",
             Outcome::NotInKernel => "not in this kernel",
+            Outcome::Skipped => "skipped: bpf is not an active LSM",
             Outcome::LoadFailed => "load failed",
             Outcome::Inconclusive => "inconclusive",
         }
@@ -83,6 +86,7 @@ pub(crate) fn from_selection(selection: &Selection) -> Verification {
                         ProbeOutcome::Works => (Outcome::Works, None),
                         ProbeOutcome::Silent => (Outcome::Silent, None),
                         ProbeOutcome::NotInKernel => (Outcome::NotInKernel, None),
+                        ProbeOutcome::LsmInactive => (Outcome::Skipped, None),
                         ProbeOutcome::LoadFailed(e) => (Outcome::LoadFailed, Some(e.clone())),
                         ProbeOutcome::TriggerFailed(r) => (Outcome::Inconclusive, Some(r.clone())),
                     };

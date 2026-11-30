@@ -106,7 +106,7 @@ if [[ "${1:-}" == "--in-guest" ]]; then
   # P9 (ADR 0006): a user namespace was created while learning, so creating
   # them stays open, and nf_tables configuration is cut inside them.
   if grep -q '^userns = false' "$w/learned.toml" \
-     && grep -q '^userns_inside = \["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup", "fs-overlay"\]' "$w/learned.toml"; then
+     && grep -q '^userns_inside = \["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched", "fs-host-only", "fs-cgroup", "fs-overlay"\]' "$w/learned.toml"; then
     echo "  PASS  learned cut: creation open, netfilter cut inside user namespaces"
   else
     echo "  FAIL  learned cut: creation open, netfilter cut inside user namespaces"; fails=$((fails+1))

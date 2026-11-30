@@ -221,7 +221,8 @@ fn session(tiers: Vec<(Hook, Tier)>) -> Session {
     }
 }
 
-const ALL_TIERS: [(Hook, Tier); 7] = [
+const ALL_TIERS: [(Hook, Tier); 8] = [
+    (Hook::NetlinkSend, Tier::T1b),
     (Hook::SocketCreate, Tier::T1b),
     (Hook::UsernsCreate, Tier::T1b),
     (Hook::KernelModuleRequest, Tier::T1b),
@@ -298,8 +299,11 @@ fn creation_is_cut_only_where_nothing_created_a_user_namespace() {
     );
     assert_eq!(
         render::learned_cut(&quiet, &no_userns_hook).userns_inside,
-        vec![crate::policy::UsernsOp::NETFILTER],
-        "the netfilter socket can still be cut (socket_create); x_tables needs its own hook"
+        vec![
+            crate::policy::UsernsOp::NETFILTER,
+            crate::policy::UsernsOp::XFRM
+        ],
+        "the netfilter and IPsec sockets can still be cut (socket_create); x_tables needs its own hook"
     );
 }
 
@@ -419,7 +423,8 @@ fn x_tables_configuration_is_one_operation_with_one_rule() {
     e.protocol = 64;
     e.reason = speculor_bpf::guard::REASON_USERNS;
     let op = Operation::of(&e);
-    assert!(op.in_userns && op.family.is_none() && op.protocol.is_none() && op.module.is_none());
+    assert!(op.in_userns && op.family.is_none() && op.protocol.is_none());
+    assert_eq!(op.module.as_deref(), Some("xtables"));
     let mut l = Learner::default();
     l.record(&e, UNIX_EPOCH);
     e.sock_type = 41; // IP6T_SO_SET_REPLACE: the same operation
@@ -430,6 +435,41 @@ fn x_tables_configuration_is_one_operation_with_one_rule() {
     assert_eq!(c[0].spec.hook, Hook::SocketSetsockopt);
     assert!(c[0].spec.validate().is_ok(), "{:?}", c[0].spec);
     assert!(Operation::of_spec(&c[0].spec).in_userns);
+    let rule = crate::policy::render_spec(&c[0].spec).unwrap();
+    assert!(rule.contains("option = \"xtables\""), "{rule}");
+}
+
+#[test]
+fn tcp_ulp_is_an_operation_for_everyone_with_an_enabled_rule() {
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    let Some(mut e) = event(Hook::SocketSetsockopt, &env, GONE, 1000, NO_CGROUP) else {
+        return;
+    };
+    e.family = 2;
+    (e.sock_type, e.protocol) = speculor_bpf::guard::TCP_ULP;
+    e.reason = 0;
+    let op = Operation::of(&e);
+    assert!(!op.in_userns);
+    assert_eq!(op.module.as_deref(), Some("tcp-ulp"));
+    assert_eq!(
+        op.describe(),
+        "socket_setsockopt TCP_ULP (kTLS, ESP over TCP, SMC)"
+    );
+    let mut l = Learner::default();
+    l.record(&e, UNIX_EPOCH);
+    let c = l.candidates();
+    assert_eq!(c.len(), 1);
+    assert!(c[0].spec.validate().is_ok(), "{:?}", c[0].spec);
+    assert!(!Operation::of_spec(&c[0].spec).in_userns);
+    // A host program: never held back as a container rule (here only
+    // because the test identity is coarse).
+    assert_eq!(
+        c[0].disabled_because(true),
+        Some("Disabled because it is coarse. Uncomment only after review.")
+    );
+    let rule = crate::policy::render_spec(&c[0].spec).unwrap();
+    assert!(rule.contains("option = \"tcp-ulp\""), "{rule}");
+    assert_eq!(crate::policy::parse(&rule).unwrap()[0], c[0].spec);
 }
 
 fn mount_event(fs: &str, hostfs: bool) -> Option<GuardEvent> {

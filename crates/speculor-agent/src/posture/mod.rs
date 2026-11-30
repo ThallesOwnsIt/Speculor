@@ -8,6 +8,7 @@ pub mod kernel;
 pub mod modules;
 pub mod net;
 pub mod render;
+pub mod risk;
 pub mod surface;
 pub mod sysroot;
 pub mod tiers;
@@ -31,6 +32,8 @@ pub struct Report {
     pub host: Host,
     pub enforcement: Enforcement,
     pub findings: Vec<Finding>,
+    /// Attack surfaces ranked by reach and fuzzing bugs (ADR 0008).
+    pub surfaces: risk::RiskReport,
     pub exposed_services: Vec<Listener>,
     pub limitations: Vec<String>,
     /// Live per-hook results from `posture --verify`.
@@ -109,16 +112,14 @@ pub fn collect(root: &SysRoot) -> Report {
     };
 
     let inventory = modules::Inventory::load(root, &release);
-    let findings = surface::check_all(
-        &surface::Context {
-            root,
-            release: &release,
-            config: config.as_ref(),
-            arch: &arch,
-            cmdline: &cmdline,
-        },
-        &inventory,
-    );
+    let findings = surface::check_all(&surface::Context {
+        root,
+        release: &release,
+        config: config.as_ref(),
+        arch: &arch,
+        cmdline: &cmdline,
+    });
+    let surfaces = risk::rank(root, &inventory, &findings);
 
     let (exposed_services, unattributed) = net::exposed_listeners(root);
     let privileged = effective_uid(root) == Some(0);
@@ -168,6 +169,7 @@ pub fn collect(root: &SysRoot) -> Report {
             suggested_lsm,
         },
         findings,
+        surfaces,
         exposed_services,
         limitations,
         verification: None,
@@ -264,7 +266,6 @@ mod tests {
             "kernel.reboot_pending",
             "kernel.userns.unprivileged",
             "kernel.io_uring",
-            "kernel.module.af_alg",
         ] {
             assert!(
                 exposed.contains(&id),
@@ -287,6 +288,24 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("(inferred; run `posture --verify`"), "{text}");
+        // The ranking: io_uring is open to every user here (no sysctl), and
+        // mount parameters through a user namespace (63000 namespaces).
+        assert!(text.contains("ATTACK SURFACE"), "{text}");
+        let io = &report
+            .surfaces
+            .surfaces
+            .iter()
+            .find(|s| s.slug == "io_uring")
+            .unwrap();
+        assert_eq!(io.reach, risk::Reach::Anyone);
+        let nf = &report
+            .surfaces
+            .surfaces
+            .iter()
+            .find(|s| s.slug == "fs_params")
+            .unwrap();
+        assert_eq!(nf.reach, risk::Reach::Userns);
+        assert!(json["surfaces"]["surfaces"].as_array().unwrap().len() > 30);
 
         // What `--verify` measured on the Ubuntu 24.04 runner: T1 silent,
         // T1b works, for every hook.

@@ -23,8 +23,11 @@
 //! [cut]
 //! socket_families = "rare"     # all but unix, inet, inet6, netlink; or [38, 19]
 //! userns = true                # creating user namespaces
-//! userns_inside = ["netlink-netfilter", "xtables", "fs-host-only", "fs-cgroup"]
+//! userns_inside = ["netlink-netfilter", "netlink-xfrm", "xtables", "net-sched",
+//!                  "fs-host-only", "fs-cgroup"]
 //!                              # cut inside user namespaces (ADR 0006)
+//! socket_options = ["tcp-ulp"] # cut for everyone: TCP upper-layer protocols,
+//!                              # kTLS above all (ADR 0008)
 //! module_autoload = true       # the request matrix of ADR 0005
 //! risky_modules = ["net-pf-38", "algif-*"]
 //! blocked_modules = []         # refused at load, whoever asks
@@ -63,6 +66,8 @@ struct CutEntry {
     userns: bool,
     #[serde(default)]
     userns_inside: Vec<String>,
+    #[serde(default)]
+    socket_options: Vec<String>,
     #[serde(default)]
     module_autoload: bool,
     #[serde(default)]
@@ -129,6 +134,9 @@ pub enum UsernsOp {
     /// Mounting this filesystem type, as the kernel names it (`cgroup` is
     /// cgroup v1, `overlay`, `fuse`).
     Fs(String),
+    /// Changing traffic control over rtnetlink: qdiscs, classes, filters,
+    /// actions, chains (ADR 0008). Addresses, routes and links stay open.
+    NetSched,
 }
 
 /// Kernel filesystem type names: short, without spaces or slashes.
@@ -152,11 +160,62 @@ pub const XTABLES_SOCKOPTS: [(i32, i32, &str); 8] = [
     (41, 65, "IP6T_SO_SET_ADD_COUNTERS"),
 ];
 
+/// A socket option cut for everyone (ADR 0008, step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SocketOption {
+    /// `setsockopt(SOL_TCP, TCP_ULP, ...)`: attaching a TCP upper-layer
+    /// protocol, kTLS above all (also ESP over TCP and SMC). Any user can.
+    TcpUlp,
+}
+
+impl SocketOption {
+    pub const ALL: [Self; 1] = [Self::TcpUlp];
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|o| o.name() == s)
+            .ok_or_else(|| format!("cut.socket_options: {s:?} is not \"tcp-ulp\""))
+    }
+
+    /// The policy name, also what allow rules give as `option`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TcpUlp => "tcp-ulp",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::TcpUlp => "TCP_ULP (kTLS, ESP over TCP, SMC)",
+        }
+    }
+
+    /// `(level, optname)` pairs.
+    pub fn sockopts(self) -> Vec<(i32, i32)> {
+        match self {
+            Self::TcpUlp => vec![speculor_bpf::guard::TCP_ULP],
+        }
+    }
+}
+
+/// Every `(level, optname)` the options cut.
+pub fn option_sockopts(options: &[SocketOption]) -> Vec<(i32, i32)> {
+    options.iter().flat_map(|o| o.sockopts()).collect()
+}
+
 impl UsernsOp {
     /// nf_tables configuration (`NETLINK_NETFILTER`).
     pub const NETFILTER: Self = Self::Socket {
         family: AF_NETLINK,
         protocol: Some(12),
+    };
+
+    /// IPsec configuration (`NETLINK_XFRM`): security associations and
+    /// policies. PF_KEY, the other channel, is a rare family.
+    pub const XFRM: Self = Self::Socket {
+        family: AF_NETLINK,
+        protocol: Some(6),
     };
 
     /// cgroup v1 (`cgroup2` is v2).
@@ -172,11 +231,12 @@ impl UsernsOp {
         let bad = || {
             format!(
                 "cut.userns_inside: {s:?} is not \"netlink-<protocol>\", \"<family>/<protocol>\" \
-                 (protocol may be *), \"xtables\", \"fs-host-only\" or \"fs-<type>\""
+                 (protocol may be *), \"xtables\", \"net-sched\", \"fs-host-only\" or \"fs-<type>\""
             )
         };
         match s {
             "xtables" => return Ok(Self::Xtables),
+            "net-sched" => return Ok(Self::NetSched),
             "fs-host-only" => return Ok(Self::FsHostOnly),
             _ => {}
         }
@@ -214,6 +274,7 @@ impl UsernsOp {
     pub fn name(&self) -> String {
         match *self {
             Self::Xtables => "xtables".into(),
+            Self::NetSched => "net-sched".into(),
             Self::FsHostOnly => "fs-host-only".into(),
             Self::Fs(ref t) => format!("fs-{t}"),
             Self::Socket {
@@ -245,6 +306,9 @@ impl UsernsOp {
             Self::Xtables => {
                 "x_tables configuration (iptables, ip6tables, arptables, ebtables)".into()
             }
+            Self::NetSched => {
+                "traffic control configuration (qdiscs, classes, filters, actions)".into()
+            }
             Self::FsHostOnly => {
                 "mounting filesystems only the host can mount (ext4, xfs, 9p...)".into()
             }
@@ -258,13 +322,36 @@ impl UsernsOp {
             Self::Socket { .. } => Hook::SocketCreate,
             Self::Xtables => Hook::SocketSetsockopt,
             Self::FsHostOnly | Self::Fs(_) => Hook::FsContextParseParam,
+            Self::NetSched => Hook::NetlinkSend,
         }
+    }
+}
+
+/// The name of an rtnetlink message type the traffic control cut covers;
+/// 0 is how the program reports a batch longer than it walks.
+pub fn tc_message_name(t: i32) -> String {
+    match t {
+        0 => "a batch of more than 64 messages".into(),
+        36 => "RTM_NEWQDISC".into(),
+        37 => "RTM_DELQDISC".into(),
+        40 => "RTM_NEWTCLASS".into(),
+        41 => "RTM_DELTCLASS".into(),
+        44 => "RTM_NEWTFILTER".into(),
+        45 => "RTM_DELTFILTER".into(),
+        48 => "RTM_NEWACTION".into(),
+        49 => "RTM_DELACTION".into(),
+        100 => "RTM_NEWCHAIN".into(),
+        101 => "RTM_DELCHAIN".into(),
+        t => format!("message type {t}"),
     }
 }
 
 /// The name of a socket option the x_tables cut covers, for people:
 /// `IPT_SO_SET_REPLACE`.
 pub fn sockopt_name(level: i32, optname: i32) -> String {
+    if (level, optname) == speculor_bpf::guard::TCP_ULP {
+        return "TCP_ULP".into();
+    }
     XTABLES_SOCKOPTS
         .iter()
         .find(|(l, n, _)| *l == level && *n == optname)
@@ -292,6 +379,41 @@ pub fn inside_sockets(ops: &[UsernsOp]) -> Vec<(u32, Option<i32>)> {
         .collect()
 }
 
+/// Filesystems a user namespace may mount (`FS_USERNS_MOUNT`): the
+/// `fs-host-only` cut never touches them.
+pub const USERNS_MOUNTABLE: [&str; 11] = [
+    "proc",
+    "sysfs",
+    "tmpfs",
+    "ramfs",
+    "devpts",
+    "mqueue",
+    "cgroup",
+    "cgroup2",
+    "fuse",
+    "overlay",
+    "binfmt_misc",
+];
+
+/// Whether `ops` cut `op`, an operation inside user namespaces that
+/// learning saw.
+pub fn inside_cuts(ops: &[UsernsOp], op: &crate::learn::Operation) -> bool {
+    match op.hook {
+        Hook::NetlinkSend => ops.contains(&UsernsOp::NetSched),
+        Hook::SocketSetsockopt => ops.contains(&UsernsOp::Xtables),
+        Hook::SocketCreate => op.family.is_some_and(|f| {
+            inside_sockets(ops)
+                .iter()
+                .any(|&(cf, cp)| cf == f && (cp.is_none() || cp == op.protocol))
+        }),
+        Hook::FsContextParseParam => op.module.as_deref().is_some_and(|t| {
+            let (host_only, types) = inside_fs(ops);
+            types.contains(&t) || (host_only && !USERNS_MOUNTABLE.contains(&t))
+        }),
+        _ => false,
+    }
+}
+
 /// The mount cuts among `ops`, as the guard takes them: whether every
 /// filesystem only the host can mount is cut, and the types cut by name.
 pub fn inside_fs(ops: &[UsernsOp]) -> (bool, Vec<&str>) {
@@ -316,14 +438,16 @@ pub fn inside_sockopts(ops: &[UsernsOp]) -> Vec<(i32, i32)> {
 
 /// The operations P9 (ADR 0006) cuts inside user namespaces by default:
 /// netfilter configuration over both of its channels (netlink and
-/// setsockopt), filesystems only the host can mount, and cgroup v1 (D21):
-/// clearly dangerous, and rarely or never legitimate there. Learning adds
-/// overlay where no overlay was mounted inside a user namespace (D21); the
-/// rest is the operator's choice.
+/// setsockopt), IPsec and traffic control configuration (ADR 0008, step 3),
+/// filesystems only the host can mount, and cgroup v1 (D21): clearly
+/// dangerous, and rarely or never legitimate there. Learning adds overlay where no overlay was
+/// mounted inside a user namespace (D21); the rest is the operator's choice.
 pub fn default_userns_inside() -> Vec<UsernsOp> {
     vec![
         UsernsOp::NETFILTER,
+        UsernsOp::XFRM,
         UsernsOp::Xtables,
+        UsernsOp::NetSched,
         UsernsOp::FsHostOnly,
         UsernsOp::cgroup_v1(),
     ]
@@ -337,6 +461,8 @@ pub struct Cut {
     pub userns: bool,
     /// Socket operations denied to callers inside a user namespace.
     pub userns_inside: Vec<UsernsOp>,
+    /// Socket options denied to everyone.
+    pub socket_options: Vec<SocketOption>,
     /// The ADR 0005 request matrix for module autoload.
     pub module_autoload: bool,
     pub risky_modules: Vec<String>,
@@ -417,10 +543,18 @@ pub fn parse_policy(text: &str) -> Result<Policy, String> {
                     "cut.userns_inside: more than {USERNS_INSIDE_MAX} operations"
                 ));
             }
+            let mut socket_options = Vec::new();
+            for s in &c.socket_options {
+                let o = SocketOption::parse(s)?;
+                if !socket_options.contains(&o) {
+                    socket_options.push(o);
+                }
+            }
             Some(Cut {
                 socket_families,
                 userns: c.userns,
                 userns_inside,
+                socket_options,
                 module_autoload: c.module_autoload,
                 risky_modules: c.risky_modules,
                 blocked_modules: c.blocked_modules,
@@ -463,6 +597,8 @@ struct AllowEntry {
     module: Option<String>,
     /// fs_context_parse_param: the filesystem type.
     fs: Option<String>,
+    /// socket_setsockopt: the option, "tcp-ulp" or "xtables".
+    option: Option<String>,
     exe: Option<PathBuf>,
     unit: Option<String>,
     cgroup: Option<PathBuf>,
@@ -501,10 +637,32 @@ fn allow_specs(entries: Vec<AllowEntry>) -> Result<Vec<AllowSpec>, String> {
             {
                 return Err(format!("rule {n}: exe must be an absolute path"));
             }
-            let module = match (hook, e.module, e.fs) {
+            let fs = match (hook, e.option) {
+                (Hook::SocketSetsockopt, Some(o)) => {
+                    if e.fs.is_some() || e.module.is_some() {
+                        return Err(format!(
+                            "rule {n}: socket_setsockopt rules take option, not module or fs"
+                        ));
+                    }
+                    if !speculor_bpf::guard::SOCKOPT_NAMES.contains(&o.as_str()) {
+                        return Err(format!(
+                            "rule {n}: option must be \"tcp-ulp\" or \"xtables\", not {o:?}"
+                        ));
+                    }
+                    Some(o)
+                }
+                (_, Some(_)) => {
+                    return Err(format!(
+                        "rule {n}: only socket_setsockopt rules take option"
+                    ));
+                }
+                (_, None) => e.fs,
+            };
+            let module = match (hook, e.module, fs) {
                 (_, Some(_), Some(_)) => {
                     return Err(format!("rule {n}: give either module or fs, not both"));
                 }
+                (Hook::SocketSetsockopt, None, option) => option,
                 (Hook::FsContextParseParam, Some(_), None) => {
                     return Err(format!(
                         "rule {n}: fs_context_parse_param rules name a filesystem with fs, \
@@ -575,12 +733,19 @@ pub fn render_cut(cut: &Cut) -> String {
         ),
     };
     let inside: Vec<String> = cut.userns_inside.iter().map(UsernsOp::name).collect();
+    let options: Vec<String> = cut
+        .socket_options
+        .iter()
+        .map(|o| o.name().to_string())
+        .collect();
     format!(
         "[cut]\nsocket_families = {families}\nuserns = {}\nuserns_inside = [{}]\n\
+         socket_options = [{}]\n\
          module_autoload = {}\nrisky_modules = [{}]\nblocked_modules = [{}]\n\
          module_integrity = {}\nexecutor = {}\n",
         cut.userns,
         list(&inside),
+        list(&options),
         cut.module_autoload,
         list(&cut.risky_modules),
         list(&cut.blocked_modules),
@@ -611,6 +776,7 @@ pub fn render_spec(spec: &AllowSpec) -> Option<String> {
     }
     match (&spec.module, spec.hook) {
         (Some(t), Hook::FsContextParseParam) => s += &format!("fs = {}\n", toml_str(t)),
+        (Some(o), Hook::SocketSetsockopt) => s += &format!("option = {}\n", toml_str(o)),
         (Some(m), _) => s += &format!("module = {}\n", toml_str(m)),
         (None, _) => {}
     }
@@ -772,12 +938,16 @@ mod tests {
             default_userns_inside(),
             vec![
                 UsernsOp::NETFILTER,
+                UsernsOp::XFRM,
                 UsernsOp::Xtables,
+                UsernsOp::NetSched,
                 UsernsOp::FsHostOnly,
                 UsernsOp::cgroup_v1()
             ],
-            "netfilter over both channels, host-only filesystems, cgroup v1 (D21)"
+            "netfilter over both channels, IPsec, traffic control, host-only filesystems, \
+             cgroup v1 (D21)"
         );
+        assert_eq!(UsernsOp::XFRM.name(), "netlink-xfrm");
         let fs = parse_policy(
             "[cut]\nuserns_inside = [\"fs-host-only\", \"fs-cgroup\", \"fs-overlay\"]\n",
         )
@@ -853,6 +1023,90 @@ mod tests {
     }
 
     #[test]
+    fn inside_cuts_says_which_seen_operations_a_cut_denies() {
+        use crate::learn::Operation;
+        let op = |hook, family, protocol, module: Option<&str>| Operation {
+            hook,
+            family,
+            protocol,
+            module: module.map(str::to_string),
+            in_userns: true,
+        };
+        let defaults = default_userns_inside();
+        assert!(inside_cuts(
+            &defaults,
+            &op(Hook::SocketCreate, Some(16), Some(12), None)
+        ));
+        assert!(inside_cuts(
+            &defaults,
+            &op(Hook::SocketCreate, Some(16), Some(6), None)
+        ));
+        assert!(!inside_cuts(
+            &defaults,
+            &op(Hook::SocketCreate, Some(16), Some(0), None)
+        ));
+        assert!(inside_cuts(
+            &defaults,
+            &op(Hook::SocketSetsockopt, None, None, Some("xtables"))
+        ));
+        assert!(inside_cuts(
+            &defaults,
+            &op(Hook::NetlinkSend, None, None, None)
+        ));
+        assert!(!inside_cuts(
+            &[UsernsOp::NETFILTER],
+            &op(Hook::NetlinkSend, None, None, None)
+        ));
+        let fs = |t| op(Hook::FsContextParseParam, None, None, Some(t));
+        assert!(inside_cuts(&defaults, &fs("ext4")), "host-only");
+        assert!(inside_cuts(&defaults, &fs("cgroup")), "cgroup v1 by name");
+        assert!(
+            !inside_cuts(&defaults, &fs("overlay")),
+            "overlay left open where a rootless container mounted one"
+        );
+        let all = [defaults.clone(), vec![UsernsOp::overlay()]].concat();
+        assert!(inside_cuts(&all, &fs("overlay")));
+        assert!(UsernsOp::parse("net-sched").unwrap() == UsernsOp::NetSched);
+        assert_eq!(UsernsOp::NetSched.name(), "net-sched");
+        assert_eq!(tc_message_name(36), "RTM_NEWQDISC");
+        assert_eq!(tc_message_name(0), "a batch of more than 64 messages");
+    }
+
+    #[test]
+    fn socket_options_and_option_rules() {
+        let p = parse_policy(
+            "[cut]\nsocket_options = [\"tcp-ulp\", \"tcp-ulp\"]\n\
+             [[allow]]\nhook = \"socket_setsockopt\"\noption = \"tcp-ulp\"\n\
+             exe = \"/usr/sbin/nginx\"\nunit = \"nginx.service\"\n",
+        )
+        .unwrap();
+        let cut = p.cut.unwrap();
+        assert_eq!(
+            cut.socket_options,
+            vec![SocketOption::TcpUlp],
+            "duplicates merged"
+        );
+        assert_eq!(option_sockopts(&cut.socket_options), vec![(6, 31)]);
+        assert_eq!(p.allow[0].module.as_deref(), Some("tcp-ulp"));
+        assert_eq!(parse(&render_spec(&p.allow[0]).unwrap()).unwrap(), p.allow);
+        assert_eq!(sockopt_name(6, 31), "TCP_ULP");
+        for (bad, why) in [
+            ("[cut]\nsocket_options = [\"tls\"]\n", "not \"tcp-ulp\""),
+            (
+                "[[allow]]\nhook = \"socket_setsockopt\"\noption = \"tls\"\neuid = 0\n",
+                "option must be",
+            ),
+            (
+                "[[allow]]\nhook = \"socket_create\"\nfamily = 38\noption = \"tcp-ulp\"\neuid = 0\n",
+                "only socket_setsockopt rules take option",
+            ),
+        ] {
+            let err = parse_policy(bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn rendered_cut_and_kernel_parse_back() {
         let cut = Cut {
             socket_families: Families::List(vec![38, 19]),
@@ -864,6 +1118,7 @@ mod tests {
                     protocol: None,
                 },
             ],
+            socket_options: vec![SocketOption::TcpUlp],
             module_autoload: true,
             risky_modules: vec!["net-pf-38".into(), "crypto-*".into()],
             blocked_modules: vec!["algif_aead".into()],

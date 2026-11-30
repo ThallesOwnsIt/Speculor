@@ -91,6 +91,15 @@ fn needs(cut: &Cut) -> Vec<(Hook, &'static str)> {
             "x_tables configuration inside user namespaces",
         ));
     }
+    if !cut.socket_options.is_empty() {
+        v.push((Hook::SocketSetsockopt, "TCP upper-layer protocols (kTLS)"));
+    }
+    if cut.userns_inside.contains(&UsernsOp::NetSched) {
+        v.push((
+            Hook::NetlinkSend,
+            "traffic control configuration inside user namespaces",
+        ));
+    }
     if cut.module_autoload {
         v.push((Hook::KernelModuleRequest, "module autoload"));
     }
@@ -672,6 +681,16 @@ fn apply(
         .map_err(|e| err("operations inside user namespaces", &e))?;
     g.set_userns_sockopt(&policy::inside_sockopts(&cut.userns_inside), act)
         .map_err(|e| err("socket options inside user namespaces", &e))?;
+    g.set_sockopt_rules(&policy::option_sockopts(&cut.socket_options), act)
+        .map_err(|e| err("socket options", &e))?;
+    if g.plan().iter().any(|(h, _)| *h == Hook::NetlinkSend) {
+        g.set_netsched(if cut.userns_inside.contains(&UsernsOp::NetSched) {
+            act
+        } else {
+            Action::None
+        })
+        .map_err(|e| err("traffic control inside user namespaces", &e))?;
+    }
     let (host_only, fs_types) = policy::inside_fs(&cut.userns_inside);
     g.set_userns_fs(host_only, &fs_types, act)
         .map_err(|e| err("mounts inside user namespaces", &e))?;
@@ -767,7 +786,7 @@ pub fn describe(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> 
     }
     if matches!(
         e.hook,
-        Hook::SocketCreate | Hook::SocketSetsockopt | Hook::FsContextParseParam
+        Hook::SocketCreate | Hook::SocketSetsockopt | Hook::FsContextParseParam | Hook::NetlinkSend
     ) && e.reason & REASON_USERNS != 0
     {
         why.push("cut inside user namespaces");
@@ -804,7 +823,12 @@ pub fn describe(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> 
                 ""
             }
         )
-    } else if e.hook == Hook::SocketSetsockopt {
+    } else if e.hook == Hook::NetlinkSend {
+        format!(
+            "netlink_send {} (traffic control) on a network owned by a user namespace",
+            policy::tc_message_name(e.sock_type)
+        )
+    } else if e.hook == Hook::SocketSetsockopt && e.reason & REASON_USERNS != 0 {
         format!(
             "socket_setsockopt {} (x_tables) on a network owned by a user namespace",
             policy::sockopt_name(e.sock_type, e.protocol)
@@ -867,6 +891,26 @@ fn hint(e: &GuardEvent, ctl: &Control) -> Option<(String, String)> {
                 e.module
             ),
         )),
+        Hook::NetlinkSend => Some((
+            format!("tc {prog}"),
+            format!(
+                "speculor: hint: {prog} tried to change traffic control (qdiscs, filters) on a \
+                 network owned by a user namespace, where it is cut. If it is a container or \
+                 tool this host relies on, allow it (speculor learn proposes the rule) and reload \
+                 with `{}`, or remove \"net-sched\" from userns_inside.",
+                ctl.reload
+            ),
+        )),
+        Hook::SocketSetsockopt if e.reason & REASON_USERNS == 0 => Some((
+            format!("ulp {prog}"),
+            format!(
+                "speculor: hint: {prog} tried to attach a TCP upper-layer protocol (kTLS, ESP \
+                 over TCP or SMC), which is cut. If this host relies on it (nginx or HAProxy \
+                 with kTLS, NFS over TLS), allow it (speculor learn proposes the rule) and \
+                 reload with `{}`, or remove \"tcp-ulp\" from socket_options.",
+                ctl.reload
+            ),
+        )),
         Hook::SocketSetsockopt => Some((
             format!("xtables {prog}"),
             format!(
@@ -893,6 +937,7 @@ mod tests {
             socket_families: Families::Rare,
             userns: true,
             userns_inside: vec![UsernsOp::NETFILTER],
+            socket_options: vec![],
             module_autoload: false,
             risky_modules: vec![],
             blocked_modules: vec!["algif_aead".into()],
@@ -1004,6 +1049,24 @@ mod tests {
         let (_, text) = hint(&e, &Control::pid(7)).unwrap();
         assert!(
             text.contains("kill -HUP 7") && text.contains("remove \"xtables\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn tcp_ulp_denials_name_the_option_and_the_way_back() {
+        let e = denied(Hook::SocketSetsockopt, 2, 31, 0);
+        let e = GuardEvent { sock_type: 6, ..e };
+        let line = describe(&e, &Ksyms::default(), &HashMap::new());
+        assert!(
+            line.contains("DENY  socket_setsockopt TCP_ULP (kTLS, ESP over TCP, SMC)")
+                && line.contains("[no allow rule]"),
+            "{line}"
+        );
+        let (key, text) = hint(&e, &Control::pid(7)).unwrap();
+        assert!(key.starts_with("ulp "), "{key}");
+        assert!(
+            text.contains("kill -HUP 7") && text.contains("remove \"tcp-ulp\" from socket_options"),
             "{text}"
         );
     }

@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use super::Report;
+use super::risk::{Reach, RiskReport, SurfaceRisk};
 use super::surface::{Finding, Severity, Status};
 use super::tiers::Availability;
 
@@ -172,6 +173,8 @@ pub fn text(r: &Report, color: bool) -> String {
         );
     }
 
+    surfaces(&mut out, &p, &r.surfaces);
+
     let _ = writeln!(out, "\n{}", p.header("EXPOSED SERVICES"));
     if r.exposed_services.is_empty() {
         let _ = writeln!(out, "  none found on non-loopback addresses");
@@ -215,6 +218,86 @@ pub fn text(r: &Report, color: bool) -> String {
         }
     }
     out
+}
+
+fn surfaces(out: &mut String, p: &Painter, r: &RiskReport) {
+    let _ = writeln!(
+        out,
+        "\n{}  ranked by who can reach it, then by bugs the kernel's fuzzer found in it",
+        p.header("ATTACK SURFACE")
+    );
+    let _ = writeln!(
+        out,
+        "  BUGS: reported to syzbot {}..{} (snapshot {}); OPEN: not fixed yet. Few bugs found is no promise of none.",
+        r.window_from, r.window_to, r.taken
+    );
+    let row = |out: &mut String, s: &SurfaceRisk| {
+        let title = if s.reach.open_to_all() {
+            p.paint("1", &s.title)
+        } else {
+            s.title.clone()
+        };
+        let _ = writeln!(
+            out,
+            "  {:>5} {:>5}  {:<19} {title}",
+            s.bugs.window,
+            s.bugs.open,
+            s.reach.label()
+        );
+        let cut = match &s.cut {
+            Some(c) => format!("cut: {c}"),
+            None => p.paint("33", "not cuttable yet"),
+        };
+        let _ = writeln!(out, "  {:>32} {cut}", "");
+    };
+    let open: Vec<&SurfaceRisk> = r
+        .surfaces
+        .iter()
+        .filter(|s| s.reach.open_to_all())
+        .collect();
+    let _ = writeln!(
+        out,
+        "  {:>5} {:>5}  {:<19} SURFACE",
+        "BUGS", "OPEN", "REACH"
+    );
+    for s in &open {
+        row(out, s);
+    }
+    let some: Vec<&SurfaceRisk> = r
+        .surfaces
+        .iter()
+        .filter(|s| matches!(s.reach, Reach::Group(_) | Reach::UsernsRestricted))
+        .collect();
+    if !some.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}",
+            p.paint("2", "-- some users or programs only --")
+        );
+        for s in &some {
+            row(out, s);
+        }
+    }
+    let names = |want: &dyn Fn(&Reach) -> bool| -> Vec<&str> {
+        r.surfaces
+            .iter()
+            .filter(|s| want(&s.reach))
+            .map(|s| s.slug.as_str())
+            .collect()
+    };
+    let unknown = names(&|r| *r == Reach::Unknown);
+    if !unknown.is_empty() {
+        let _ = writeln!(out, "  unknown here: {}", unknown.join(", "));
+    }
+    let closed = names(&|r| matches!(r, Reach::Closed | Reach::Absent));
+    if !closed.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            p.paint("32", "closed or absent here:"),
+            closed.join(", ")
+        );
+    }
 }
 
 fn finding(out: &mut String, p: &Painter, f: &Finding) {

@@ -1,0 +1,405 @@
+# Kernel attack surfaces that Speculor cuts, measures or plans to cut
+# (ADR 0008). First pass, reviewed with the owner before any cut depends on
+# it. `posture` ranks the ones a host exposes; `scripts/syzbot-snapshot.py`
+# counts the bugs syzbot found in each (data/syzbot.toml).
+#
+# Fields:
+#   slug, title  identity; the slug keys data/syzbot.toml.
+#   reach        how an unprivileged local user gets to it on a stock kernel:
+#                  "anyone": a plain system call;
+#                  "userns": a capability that creating a user namespace
+#                            grants over its own network or mount namespace;
+#                  "group":  a device node or feature for one group (`group`).
+#   gate         optional posture finding whose status says whether this
+#                host closed the surface (e.g. a sysctl): "ok" means closed.
+#                "perf_event_paranoid" is special: see posture/risk.rs.
+#   device       optional device node whose presence and mode decide reach.
+#   modules      kernel modules that implement it: posture reads their state
+#                (built in, loaded, loadable on demand, blocked, absent).
+#   autoload     false when the kernel loads those modules on demand only for
+#                privileged callers: then "loadable" does not count as reach.
+#   cut          the policy line that cuts it; empty: not cuttable yet.
+#   subsystems   syzbot subsystem labels whose bugs all count.
+#   functions    globs on the crashing function in a bug's title ("KASAN:
+#                use-after-free Read in tipc_conn_close" -> tipc_conn_close);
+#                matching bugs count, within `functions_in` labels when given.
+#   exclude      surfaces whose bugs do not count here (they count there).
+#   note         what the numbers do not say.
+
+# --- Socket families any user can open ------------------------------------
+
+[[surface]]
+slug = "af_alg"
+title = "AF_ALG crypto sockets"
+reach = "anyone"
+modules = ["af_alg", "algif_aead", "algif_skcipher", "algif_hash", "algif_rng"]
+cut = 'socket_families = "rare"'
+subsystems = ["crypto"]
+note = "syzbot's crypto label covers all kernel crypto; from user space it is reached mostly through AF_ALG."
+
+[[surface]]
+slug = "tipc"
+title = "TIPC sockets"
+reach = "anyone"
+modules = ["tipc"]
+cut = 'socket_families = "rare"'
+subsystems = ["tipc"]
+
+[[surface]]
+slug = "rds"
+title = "RDS sockets"
+reach = "anyone"
+modules = ["rds", "rds_tcp", "rds_rdma"]
+cut = 'socket_families = "rare"'
+subsystems = ["rds"]
+
+[[surface]]
+slug = "sctp"
+title = "SCTP (over IPv4/IPv6)"
+reach = "anyone"
+modules = ["sctp"]
+cut = "module autoload matrix (while sctp is not loaded); no per-protocol cut yet"
+subsystems = ["sctp"]
+
+[[surface]]
+slug = "dccp"
+title = "DCCP (over IPv4/IPv6)"
+reach = "anyone"
+modules = ["dccp", "dccp_ipv4", "dccp_ipv6"]
+cut = "module autoload matrix (while dccp is not loaded); no per-protocol cut yet"
+functions = ["dccp*"]
+functions_in = ["net"]
+note = "Removed from the kernel in 6.16."
+
+[[surface]]
+slug = "can"
+title = "CAN sockets"
+reach = "anyone"
+modules = ["can", "can_raw", "can_bcm", "can_gw", "can_isotp", "can_j1939"]
+cut = 'socket_families = "rare"'
+subsystems = ["can"]
+
+[[surface]]
+slug = "bluetooth"
+title = "Bluetooth sockets"
+reach = "anyone"
+modules = ["bluetooth"]
+cut = 'socket_families = "rare"'
+subsystems = ["bluetooth"]
+note = "Most paths need a Bluetooth device; syzbot fuzzes them through a virtual one."
+
+[[surface]]
+slug = "nfc"
+title = "NFC sockets"
+reach = "anyone"
+modules = ["nfc"]
+cut = 'socket_families = "rare"'
+subsystems = ["nfc"]
+
+[[surface]]
+slug = "x25"
+title = "X.25 sockets"
+reach = "anyone"
+modules = ["x25"]
+cut = 'socket_families = "rare"'
+subsystems = ["x25"]
+
+[[surface]]
+slug = "hamradio"
+title = "Amateur radio sockets (AX.25, NET/ROM, ROSE)"
+reach = "anyone"
+modules = ["ax25", "netrom", "rose"]
+cut = 'socket_families = "rare"'
+functions = ["ax25*", "nr_*", "rose_*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "smc"
+title = "SMC sockets"
+reach = "anyone"
+modules = ["smc"]
+cut = 'socket_families = "rare"'
+subsystems = ["smc"]
+
+[[surface]]
+slug = "atm"
+title = "ATM sockets"
+reach = "anyone"
+modules = ["atm"]
+cut = 'socket_families = "rare"'
+subsystems = ["atm"]
+
+[[surface]]
+slug = "pppox"
+title = "PPPoX sockets (PPPoE, L2TP, PPTP)"
+reach = "anyone"
+modules = ["pppox", "pppoe", "l2tp_ppp", "pptp"]
+cut = 'socket_families = "rare"'
+subsystems = ["ppp"]
+functions = ["pppoe*", "pppol2tp*", "l2tp*", "pptp*"]
+functions_in = ["net", "ppp"]
+
+[[surface]]
+slug = "llc"
+title = "LLC sockets"
+reach = "anyone"
+modules = ["llc2"]
+cut = 'socket_families = "rare"'
+functions = ["llc_*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "appletalk"
+title = "AppleTalk sockets"
+reach = "anyone"
+modules = ["appletalk"]
+cut = 'socket_families = "rare"'
+functions = ["atalk*", "aarp*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "rxrpc"
+title = "RxRPC sockets"
+reach = "anyone"
+modules = ["rxrpc"]
+cut = 'socket_families = "rare"'
+functions = ["rxrpc*"]
+note = "Also used by the in-kernel AFS client."
+
+[[surface]]
+slug = "kcm"
+title = "KCM sockets"
+reach = "anyone"
+modules = ["kcm"]
+cut = 'socket_families = "rare"'
+functions = ["kcm_*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "phonet"
+title = "Phonet sockets"
+reach = "anyone"
+modules = ["phonet", "pn_pep"]
+cut = 'socket_families = "rare"'
+functions = ["pn_*", "phonet*", "pep_*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "caif"
+title = "CAIF sockets"
+reach = "anyone"
+modules = ["caif_socket"]
+cut = 'socket_families = "rare"'
+functions = ["caif*", "cfpkt*", "cfserl*", "cfctrl*", "cfmuxl*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "ieee802154"
+title = "IEEE 802.15.4 sockets"
+reach = "anyone"
+modules = ["ieee802154_socket"]
+cut = 'socket_families = "rare"'
+subsystems = ["wpan"]
+
+[[surface]]
+slug = "qrtr"
+title = "Qualcomm IPC router sockets"
+reach = "anyone"
+modules = ["qrtr"]
+cut = 'socket_families = "rare"'
+functions = ["qrtr*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "vsock"
+title = "VSOCK sockets"
+reach = "anyone"
+modules = ["vsock", "vmw_vsock_virtio_transport", "vmw_vsock_vmci_transport", "hv_sock"]
+cut = 'socket_families = "rare"'
+functions = ["vsock*", "virtio_transport*", "vmci_transport*", "hvs_*"]
+note = "Used inside virtual machines (guest agents; systemd can talk to its host over it)."
+
+[[surface]]
+slug = "mctp"
+title = "MCTP sockets"
+reach = "anyone"
+modules = ["mctp"]
+cut = 'socket_families = "rare"'
+functions = ["mctp*"]
+functions_in = ["net"]
+
+# --- Reached through a user namespace ---------------------------------------
+
+[[surface]]
+slug = "packet"
+title = "Packet sockets (AF_PACKET)"
+reach = "userns"
+modules = ["af_packet"]
+cut = 'socket_families = "rare" (everyone), or userns_inside = ["17/*"]'
+functions = ["packet_*", "tpacket_*", "fanout_*"]
+functions_in = ["net"]
+note = "Used by DHCP clients, tcpdump and container runtimes."
+
+[[surface]]
+slug = "af_key"
+title = "PF_KEY sockets"
+reach = "userns"
+modules = ["af_key"]
+cut = 'socket_families = "rare"'
+functions = ["pfkey*"]
+functions_in = ["net"]
+
+[[surface]]
+slug = "xdp"
+title = "AF_XDP sockets"
+reach = "userns"
+cut = 'socket_families = "rare"'
+functions = ["xsk_*", "xdp_umem*", "xp_*"]
+functions_in = ["net", "bpf"]
+
+[[surface]]
+slug = "nfnetlink"
+title = "Netfilter over netlink (nf_tables, ipset, conntrack)"
+reach = "userns"
+modules = ["nf_tables", "nfnetlink"]
+cut = 'userns_inside = ["netlink-netfilter"]'
+subsystems = ["netfilter"]
+exclude = ["xtables"]
+note = "All netfilter bugs but x_tables': inside a user namespace, conntrack, flow tables and hooks run only for rules configured there, and those come over netlink."
+
+[[surface]]
+slug = "xtables"
+title = "Legacy netfilter tables (iptables, arptables, ebtables)"
+reach = "userns"
+modules = ["x_tables", "ip_tables", "ip6_tables", "arp_tables", "ebtables"]
+cut = 'userns_inside = ["xtables"]'
+functions = ["xt_*", "ipt_*", "ip6t_*", "arpt_*", "ebt*", "*translate_table", "do_ipt_*", "do_ip6t_*", "do_arpt_*", "x_tables*", "compat_*table*"]
+functions_in = ["netfilter", "net"]
+
+[[surface]]
+slug = "fs_params"
+title = "Mount parameters of filesystems only the host can mount"
+reach = "userns"
+cut = 'userns_inside = ["fs-host-only"]'
+functions = ["*_parse_param", "legacy_parse_param", "vfs_parse_fs*", "fs_parse*", "fs_param_*"]
+note = "Only parameter parsing is reachable from a user namespace; reading a filesystem image needs the host (most ext4, btrfs, xfs bugs)."
+
+[[surface]]
+slug = "overlayfs"
+title = "overlayfs mounts"
+reach = "userns"
+modules = ["overlay"]
+cut = 'userns_inside = ["fs-overlay"]'
+subsystems = ["overlayfs"]
+note = "Rootless containers use it."
+
+[[surface]]
+slug = "cgroup_v1"
+title = "cgroup v1 mounts"
+reach = "userns"
+cut = 'userns_inside = ["fs-cgroup"]'
+functions = ["cgroup1_*"]
+functions_in = ["cgroups"]
+note = "cgroup v1's worst flaw (release_agent) was a logic bug fuzzing does not count."
+
+[[surface]]
+slug = "fuse"
+title = "FUSE mounts"
+reach = "anyone"
+device = "/dev/fuse"
+modules = ["fuse"]
+cut = 'userns_inside = ["fs-fuse"] (mounts from user namespaces only; fusermount mounts as root)'
+subsystems = ["fuse"]
+
+[[surface]]
+slug = "ktls"
+title = "Kernel TLS (kTLS)"
+reach = "anyone"
+modules = ["tls"]
+autoload = false
+cut = 'socket_options = ["tcp-ulp"]'
+subsystems = ["tls"]
+functions = ["tls_*"]
+functions_in = ["net", "tls"]
+note = "A user reaches it only when the tls module is loaded or built in: setsockopt(TCP_ULP) loads it only for CAP_NET_ADMIN. The cut covers every TCP upper-layer protocol (ESP over TCP, SMC too)."
+
+[[surface]]
+slug = "xfrm"
+title = "IPsec configuration (XFRM over netlink)"
+reach = "userns"
+modules = ["xfrm_user"]
+cut = 'userns_inside = ["netlink-xfrm"]'
+functions = ["xfrm*", "__xfrm*", "esp_*", "esp4_*", "esp6_*", "espintcp*", "ipcomp*", "ah4_*", "ah6_*"]
+functions_in = ["net"]
+note = "PF_KEY, the other way to set up IPsec, is a rare family; per-socket policies (IP_XFRM_POLICY) need a security association first."
+
+[[surface]]
+slug = "net_sched"
+title = "Traffic control configuration (qdiscs, classes, filters)"
+reach = "userns"
+modules = ["sch_hfsc", "sch_qfq", "sch_netem", "sch_htb", "sch_drr", "sch_ets", "cls_u32", "cls_fw", "cls_route", "cls_flower", "act_mirred"]
+cut = ""
+functions = ["tc_*", "tcf_*", "__tcf_*", "qdisc_*", "__qdisc_*", "dev_qdisc*", "hfsc_*", "qfq_*", "netem_*", "htb_*", "cbq_*", "drr_*", "ets_*", "taprio_*", "cake_*", "fq_*", "fq_codel_*", "fq_pie_*", "sfq_*", "sfb_*", "choke_*", "multiq_*", "mqprio_*", "teql_*", "gred_*", "skbprio_*", "hhf_*", "u32_*", "route4_*", "tcindex_*", "rsvp_*", "fl_*", "mall_*", "cls_bpf*"]
+functions_in = ["net"]
+note = "Configured over rtnetlink, which containers also use for addresses and routes: a cut needs the message type (netlink_send), not the socket."
+
+# --- Not cuttable yet --------------------------------------------------------
+
+[[surface]]
+slug = "io_uring"
+title = "io_uring"
+reach = "anyone"
+gate = "kernel.io_uring"
+cut = ""
+subsystems = ["io-uring"]
+
+[[surface]]
+slug = "bpf_unprivileged"
+title = "BPF for unprivileged users"
+reach = "anyone"
+gate = "kernel.bpf.unprivileged"
+cut = ""
+subsystems = ["bpf"]
+note = "Most BPF bugs need program types only root can load; unprivileged users get socket filters."
+
+[[surface]]
+slug = "userfaultfd"
+title = "userfaultfd for unprivileged users"
+reach = "anyone"
+gate = "kernel.userfaultfd.unprivileged"
+cut = ""
+functions = ["userfaultfd*", "*_userfaultfd*", "uffd*", "handle_userfault*", "mfill_*"]
+note = "Its weight is as an exploit aid (it stretches race windows) more than its own bugs."
+
+[[surface]]
+slug = "perf"
+title = "perf events"
+reach = "anyone"
+gate = "perf_event_paranoid"
+cut = ""
+subsystems = ["perf"]
+note = "kernel.perf_event_paranoid=2 limits what users can measure, not the system call; Debian and Ubuntu kernels deny it to users at 3 and above."
+
+[[surface]]
+slug = "keyrings"
+title = "Kernel keyrings (keyctl)"
+reach = "anyone"
+cut = ""
+subsystems = ["keyrings"]
+
+[[surface]]
+slug = "ldisc"
+title = "Rare TTY line disciplines (HDLC, GSM 07.10)"
+reach = "anyone"
+modules = ["n_hdlc", "n_gsm"]
+cut = "module autoload matrix (while not loaded); no TIOCSETD cut yet"
+functions = ["n_hdlc*", "gsm_*", "gsmld_*", "gsm0_*", "gsm1_*"]
+
+[[surface]]
+slug = "kvm"
+title = "KVM (/dev/kvm)"
+reach = "group"
+group = "kvm"
+device = "/dev/kvm"
+cut = ""
+subsystems = ["kvm", "kvm-x86"]
