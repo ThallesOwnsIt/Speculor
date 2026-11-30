@@ -4,7 +4,7 @@
 
 ## English
 
-Bugs, fixes, suggestions and questions go through GitHub. Security problems in
+Bugs, fixes, suggestions, feature requests and questions go through GitHub. Security problems in
 speculor do not: email **security@speculor.pro** (see [SECURITY.md](SECURITY.md)).
 Issues and pull requests can be written in English or Portuguese; code and code
 comments are in English.
@@ -20,10 +20,11 @@ programs, services and users of that host.
 If a cut broke something legitimate, say which program and quote the `DENY`
 line: it names the surface and how to allow it.
 
-### Suggesting something
+### Suggestions and features
 
-Open an issue with the *Suggestion* template: what you want to do, why, and what
-you do today instead.
+Open an issue with the *Suggestion or feature* template: an idea, a feature you
+miss, a surface you think should be cut, or something that could work better.
+Say what you want to do, why, and what you do today instead.
 
 ### Sending a fix
 
@@ -91,7 +92,7 @@ A component is called working only when a test exercises it on a real kernel.
 
 ## Português
 
-Bugs, correções, sugestões e dúvidas passam pelo GitHub. Problemas de segurança
+Bugs, correções, sugestões, pedidos de funcionalidade e dúvidas passam pelo GitHub. Problemas de segurança
 no speculor não: mande e-mail para **security@speculor.pro** (veja o
 [SECURITY.md](SECURITY.md)). Issues e pull requests podem ser escritos em
 português ou inglês; o código e os comentários do código ficam em inglês.
@@ -107,9 +108,11 @@ programas, serviços e usuários desse host.
 Se um corte quebrou algo legítimo, diga qual programa e copie a linha `DENY`:
 ela nomeia a superfície e como liberar.
 
-### Sugerir algo
+### Sugestões e funcionalidades
 
-Abra uma issue com o modelo *Suggestion*: o que você quer fazer, por quê, e o
+Abra uma issue com o modelo *Suggestion or feature*: uma ideia, uma
+funcionalidade que falta, uma superfície que você acha que deveria ser cortada,
+ou algo que poderia funcionar melhor. Diga o que você quer fazer, por quê, e o
 que você faz hoje no lugar.
 
 ### Mandar uma correção

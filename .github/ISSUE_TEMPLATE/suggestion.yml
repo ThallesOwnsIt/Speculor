@@ -1,5 +1,5 @@
-name: Suggestion / Sugestão
-description: An idea, a missing feature, or something that could work better. / Uma ideia, algo que falta, ou algo que poderia funcionar melhor.
+name: Suggestion or feature / Sugestão ou funcionalidade
+description: An idea, a feature you miss, or something that could work better. / Uma ideia, uma funcionalidade que falta, ou algo que poderia funcionar melhor.
 labels: [suggestion]
 body:
   - type: textarea

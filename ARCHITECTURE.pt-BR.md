@@ -69,7 +69,7 @@ As linhas de decisão nomeiam superfícies, nunca CVEs.
 
 | Hook | O que corta |
 |---|---|
-| `socket_create` | Famílias de socket raras e especializadas (as do dia a dia, unix, inet, inet6 e netlink, nunca são cortadas); os transportes SCTP e DCCP dentro de IPv4/IPv6; configuração de netfilter e IPsec por netlink de dentro de um user namespace |
+| `socket_create` | Famílias de socket raras e especializadas (cortar as do dia a dia, unix, inet, inet6 e netlink, está fora do escopo da versão atual); os transportes SCTP e DCCP dentro de IPv4/IPv6; configuração de netfilter e IPsec por netlink de dentro de um user namespace |
 | `userns_create` | Criar user namespaces, onde o host não os usa |
 | `kernel_module_request` | Um programa sem o privilégio de carregar módulos fazendo o kernel carregar um por ele |
 | `kernel_read_file` | Carregar um módulo cujo arquivo não é de root dentro de `/lib/modules`, ou um que um escudo bloqueia |

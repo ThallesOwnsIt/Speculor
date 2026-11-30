@@ -67,7 +67,7 @@ Decision lines name surfaces, never CVEs.
 
 | Hook | What it cuts |
 |---|---|
-| `socket_create` | Rare and specialized socket families (everyday ones, unix, inet, inet6 and netlink, are never cut); the SCTP and DCCP transports inside IPv4/IPv6; netfilter and IPsec configuration over netlink from inside a user namespace |
+| `socket_create` | Rare and specialized socket families (cutting the everyday ones, unix, inet, inet6 and netlink, is outside the scope of this version); the SCTP and DCCP transports inside IPv4/IPv6; netfilter and IPsec configuration over netlink from inside a user namespace |
 | `userns_create` | Creating user namespaces, where the host does not use them |
 | `kernel_module_request` | A program without the privilege to load modules making the kernel load one for it |
 | `kernel_read_file` | Loading a module whose file is not root-owned inside `/lib/modules`, or one a shield blocks |

@@ -20,7 +20,6 @@ corta o resto, ao vivo, sem reboot.**
 - **Rode você mesmo, numa VM:**
   [speculor.pro/pt/docs/run-it-yourself](https://speculor.pro/pt/docs/run-it-yourself/)
 - **Documentação:** [speculor.pro/pt/docs](https://speculor.pro/pt/docs/)
-- **Vídeo (3 min):** [speculor.pro/pt/#video](https://speculor.pro/pt/#video)
 
 Estado: pré-alfa, [versão mais recente](https://github.com/ThallesOwnsIt/Speculor/releases/latest).
 O que funciona, e o teste por trás de cada parte:
@@ -32,7 +31,7 @@ atualizando o seu kernel.
 
 ## Contribuir e segurança
 
-Bugs, correções e sugestões: [CONTRIBUTING.md](CONTRIBUTING.md#português). As
+Bugs, correções, sugestões e funcionalidades: [CONTRIBUTING.md](CONTRIBUTING.md#português). As
 contribuições são aceitas sob a [CLA](CLA.md#tradução-para-o-português).
 
 Problemas de segurança no speculor: **security@speculor.pro**, nunca em issue
