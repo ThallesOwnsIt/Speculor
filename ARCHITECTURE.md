@@ -12,19 +12,19 @@ is patched, no kernel module is loaded, and no reboot is needed.
 ## In one picture
 
 ```
-            userspace                                          kernel
- ┌────────────────────────────────────────┐        ┌───────────────────────────────────┐
- │ speculor daemon  (systemd service)     │        │ 9 security hooks (LSM)            │
- │                                        │  load  │                                   │
- │  loader + self-test  ──────────────────┼───────▶│  guard programs (BPF), T1 or T1b  │
- │  policy + allow rules  ── resolved ────┼───────▶│  maps: cuts, allow rules, matrix  │
- │  learner  ◀──── events ────────────────┼────────│  ring buffer + aggregation map    │
- │  journal: one line per decision        │        └───────────────────────────────────┘
- │  control socket (root only)            │
- │  shield verifier (signed feed)         │        systemd fd store: holds the programs
- └────────────────────────────────────────┘        while the service restarts (no gap)
+            user space                                         kernel
+ ┌──────────────────────────────────────┐        ┌────────────────────────────────────┐
+ │ speculor service (systemd)           │        │ the kernel's security hooks (LSM)  │
+ │                                      │        │                                    │
+ │  loader and self-test  ── load ──────┼───────>│  speculor's BPF programs           │
+ │  policy and allow rules  ── rules ───┼───────>│  maps: cuts and allow rules        │
+ │  learning  <── events ───────────────┼────────│  event buffer                      │
+ │  journal: one line per decision      │        └────────────────────────────────────┘
+ │  control socket (root only)          │
+ │  shield verifier (signed feed)       │        systemd keeps the programs attached
+ └──────────────────────────────────────┘        while the service restarts (no gap)
 
- CLI: speculor status · review · ctl · report · posture · learn · enforce · policy check
+ commands: speculor status · review · ctl · report · posture · learn · enforce · policy check
 ```
 
 ## The cycle

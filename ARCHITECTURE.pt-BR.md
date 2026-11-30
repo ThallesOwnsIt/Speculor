@@ -13,19 +13,19 @@ preciso reboot.
 ## Num desenho
 
 ```
-       espaço de usuário                                       kernel
- ┌────────────────────────────────────────┐        ┌───────────────────────────────────┐
- │ daemon do speculor (serviço systemd)   │        │ 9 hooks de segurança (LSM)        │
- │                                        │ carga  │                                   │
- │  carregador + autoteste  ──────────────┼───────▶│  programas de guarda (BPF), T1/T1b│
- │  política + regras  ── resolvidas ─────┼───────▶│  mapas: cortes, regras, matriz    │
- │  aprendizado  ◀──── eventos ───────────┼────────│  ring buffer + mapa de agregação  │
- │  journal: uma linha por decisão        │        └───────────────────────────────────┘
- │  socket de controle (só root)          │
- │  escudos: verifica o feed assinado     │        fd store do systemd: segura os programas
- └────────────────────────────────────────┘        enquanto o serviço reinicia (sem buraco)
+       espaço de usuário                                        kernel
+ ┌──────────────────────────────────────┐        ┌────────────────────────────────────┐
+ │ serviço do speculor (systemd)        │        │ hooks de segurança do kernel (LSM) │
+ │                                      │        │                                    │
+ │  carga e autoteste  ── carrega ──────┼───────>│  programas BPF do speculor         │
+ │  política e regras  ── regras ───────┼───────>│  mapas: cortes e regras            │
+ │  aprendizado  <── eventos ───────────┼────────│  buffer de eventos                 │
+ │  journal: uma linha por decisão      │        └────────────────────────────────────┘
+ │  socket de controle (só root)        │
+ │  verificação dos escudos             │        o systemd mantém os programas ligados
+ └──────────────────────────────────────┘        enquanto o serviço reinicia (sem buraco)
 
- CLI: speculor status · review · ctl · report · posture · learn · enforce · policy check
+ comandos: speculor status · review · ctl · report · posture · learn · enforce · policy check
 ```
 
 ## O ciclo
