@@ -244,4 +244,4 @@ scripts                  VM labs, package build and tests, release and shield si
   are what flaw shields are for.
 - It does not promise protection against every unknown flaw. It shrinks what
   an attacker can reach.
-- There is no fleet server yet, and the package is amd64 only.
+- The package is amd64 only.

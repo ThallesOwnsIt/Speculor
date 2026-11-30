@@ -252,4 +252,4 @@ scripts                  labs em VM, build e testes do pacote, assinatura de rel
   de IPv4. As falhas ali são o papel dos escudos de falha.
 - Não promete proteção contra toda falha desconhecida. Ele diminui o que um
   atacante alcança.
-- Ainda não existe servidor de frota, e o pacote é só amd64.
+- O pacote é só amd64.
