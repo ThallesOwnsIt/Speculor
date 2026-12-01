@@ -143,7 +143,7 @@ sudo systemctl restart speculor                                   # aplicando: l
 `sudo systemctl stop speculor` solta tudo na hora, e `sudo apt remove speculor` remove. O caminho
 completo, e o que fazer quando algo quebra: [primeiros passos](https://speculor.pro/pt/docs/first-steps/).
 
-**Teste antes numa VM descartável:** o guia [rode você mesmo](https://speculor.pro/pt/docs/run-it-yourself/)
+**Teste na sua própria máquina ou numa VM:** o guia [rode você mesmo](https://speculor.pro/pt/docs/run-it-yourself/)
 passa por instalação, aprendizado, ensaio e aplicação em poucos minutos, e mostra o kernel dizendo não.
 
 ## Compilar a partir do código

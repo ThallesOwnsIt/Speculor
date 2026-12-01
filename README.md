@@ -143,7 +143,7 @@ sudo systemctl restart speculor                                   # enforcing: D
 `sudo systemctl stop speculor` detaches everything at once, and `sudo apt remove speculor` removes it.
 The full path, and what to do when something breaks: [first steps](https://speculor.pro/docs/first-steps/).
 
-**Try it in a throwaway VM first:** [run it yourself](https://speculor.pro/docs/run-it-yourself/) walks
+**Try it on your own machine or in a VM:** [run it yourself](https://speculor.pro/docs/run-it-yourself/) walks
 through install, learning, rehearsal and enforcement in a few minutes, and shows the kernel saying no.
 
 ## Build from source
