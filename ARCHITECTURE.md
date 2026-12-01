@@ -237,11 +237,8 @@ scripts                  VM labs, package build and tests, release and shield si
 - **The package** is installed, run and removed on the official cloud
   images of Ubuntu 22.04, Ubuntu 24.04 and Debian 12.
 
-## What it does not do
+## Scope
 
-- It does not patch the kernel. Keep updating it.
-- It cannot cut a surface the server uses: everyone needs IPv4. Flaws there
-  are what flaw shields are for.
-- It does not promise protection against every unknown flaw. It shrinks what
-  an attacker can reach.
-- The package is amd64 only.
+Speculor reduces the kernel's attack surface to what the server actually
+uses. For flaws in code the server does use, flaw shields cut the narrow path
+until the kernel has the fix. The package is built for amd64.

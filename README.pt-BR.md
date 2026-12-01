@@ -53,8 +53,7 @@ LSM): sem módulo de kernel e sem reboot.
 - **Escudos.** Quando uma falha cai em código que o servidor usa, um escudo assinado corta o caminho
   estreito até ela, até o kernel ter a correção, também sem reboot.
 
-O speculor não corrige o kernel, e nada pode prometer proteção contra toda falha desconhecida. Ele
-diminui o que um atacante alcança. Continue atualizando o seu kernel.
+O speculor reduz a superfície de ataque do kernel ao que o seu servidor realmente usa.
 
 ## Veja funcionando
 

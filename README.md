@@ -53,8 +53,7 @@ module, no reboot.
 - **Shields.** When a flaw lands in code the server does use, a signed shield cuts the narrow path to it
   until the kernel has the fix, also without a reboot.
 
-Speculor does not patch the kernel, and nothing can promise protection against every unknown flaw. It
-shrinks what an attacker can reach. Keep updating your kernel.
+Speculor reduces the kernel's attack surface to what your server actually uses.
 
 ## See it working
 

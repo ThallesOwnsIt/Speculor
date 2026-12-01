@@ -245,11 +245,8 @@ scripts                  labs em VM, build e testes do pacote, assinatura de rel
 - **O pacote** é instalado, executado e removido nas imagens oficiais de
   nuvem do Ubuntu 22.04, do Ubuntu 24.04 e do Debian 12.
 
-## O que ele não faz
+## Escopo
 
-- Não corrige o kernel. Continue atualizando.
-- Não consegue cortar uma superfície que o servidor usa: todo mundo precisa
-  de IPv4. As falhas ali são o papel dos escudos de falha.
-- Não promete proteção contra toda falha desconhecida. Ele diminui o que um
-  atacante alcança.
-- O pacote é só amd64.
+O speculor reduz a superfície de ataque do kernel ao que o servidor realmente
+usa. Para falhas em código que o servidor usa, os escudos de falha cortam o
+caminho estreito até o kernel ter a correção. O pacote é feito para amd64.
