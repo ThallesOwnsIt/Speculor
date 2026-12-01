@@ -31,7 +31,7 @@
 
 Um servidor Linux vem com um kernel cheio de recursos que nunca usa, e uma falha em qualquer um deles
 fica ao alcance de qualquer processo até o próximo reboot. Com falhas novas saindo o tempo todo, várias
-com exploit público (como o Copy Fail, CVE-2026-31431), hospedagens, SaaS e servidores que não podem
+com exploit público, hospedagens, SaaS e servidores que não podem
 parar ficam expostos até a próxima janela de manutenção.
 
 O speculor diminui essa exposição: aprende o que o servidor realmente usa do kernel e corta o resto, ao
