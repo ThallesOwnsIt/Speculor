@@ -31,7 +31,7 @@
 
 A Linux server ships with a kernel full of features it never uses, and a flaw in any of them is within
 reach of every process until the next reboot. With new flaws coming all the time, several with public
-exploits (such as Copy Fail, CVE-2026-31431), hosting companies, SaaS and servers that cannot stop stay
+exploits, hosting companies, SaaS and servers that cannot stop stay
 exposed until the next maintenance window.
 
 Speculor shrinks that exposure: it learns which parts of the kernel your server actually uses and cuts
