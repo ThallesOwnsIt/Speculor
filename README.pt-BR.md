@@ -29,24 +29,19 @@
 
 ## O problema
 
-Um servidor Linux vem com um kernel cheio de recursos que ele nunca usa: tipos de socket raros, user
-namespaces, carga automática de módulos, protocolos antigos de terminal. Uma falha em qualquer um deles
-pode ser alcançada por qualquer processo da máquina, e continua alcançável até o kernel ser atualizado e
-a máquina reiniciar.
+Um servidor Linux vem com um kernel cheio de recursos que nunca usa, e uma falha em qualquer um deles
+fica ao alcance de qualquer processo até o próximo reboot. Com falhas novas saindo o tempo todo, várias
+com exploit público (como o Copy Fail, CVE-2026-31431), hospedagens, SaaS e servidores que não podem
+parar ficam expostos até a próxima janela de manutenção.
 
-Falhas novas no kernel não param de aparecer, várias com exploit público (o Copy Fail,
-CVE-2026-31431, é uma de 2026). Para empresas de hospedagem, SaaS e qualquer servidor que não pode
-parar, o reboot espera a próxima janela de manutenção, e acompanhar cada falha divulgada é quase
-impossível.
+O speculor diminui essa exposição: aprende o que o servidor realmente usa do kernel e corta o resto, ao
+vivo, sem reboot e sem precisar conhecer a falha. Uma falha numa parte cortada deixa de ser alcançável,
+mesmo antes de a correção chegar.
 
 ## A solução
 
-O speculor aprende o que o seu servidor realmente usa do kernel e corta o resto, ao vivo. Cada corte é
-um pequeno programa BPF num dos pontos de checagem de segurança do próprio kernel (hooks LSM): sem módulo
-de kernel e sem reboot.
-
-Ele não precisa conhecer uma falha para bloqueá-la. O que o servidor nunca usa já está cortado, tenha ou
-não alguém achado um bug ali.
+Cada corte é um pequeno programa BPF num dos pontos de checagem de segurança do próprio kernel (hooks
+LSM): sem módulo de kernel e sem reboot.
 
 - **Aprendido, não adivinhado.** Primeiro ele observa e não nega nada. A política que ele propõe vem do
   que o servidor fez, e você revisa.

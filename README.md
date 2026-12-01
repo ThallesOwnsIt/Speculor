@@ -29,22 +29,19 @@
 
 ## The problem
 
-A Linux server ships with a kernel full of features it never touches: rare socket types, user
-namespaces, module autoloading, old terminal protocols. A flaw in any of them can be reached by any
-process on the machine, and it stays reachable until the kernel is updated and the machine reboots.
+A Linux server ships with a kernel full of features it never uses, and a flaw in any of them is within
+reach of every process until the next reboot. With new flaws coming all the time, several with public
+exploits (such as Copy Fail, CVE-2026-31431), hosting companies, SaaS and servers that cannot stop stay
+exposed until the next maintenance window.
 
-New kernel flaws keep coming, several with public exploits (Copy Fail, CVE-2026-31431, is one from
-2026). For hosting companies, SaaS and any server that cannot stop, rebooting waits for the next
-maintenance window, and keeping up with every disclosure is close to impossible.
+Speculor shrinks that exposure: it learns which parts of the kernel your server actually uses and cuts
+the rest, live, with no reboot and without needing to know the flaw. A flaw in a part that is cut can no
+longer be reached, even before the fix arrives.
 
 ## The solution
 
-Speculor learns which parts of the kernel your server actually uses, and cuts the rest, live. Each cut
-is a small BPF program at one of the kernel's own security checkpoints (LSM hooks): no kernel module, no
-reboot.
-
-It does not need to know a flaw to block it. What the server never uses is already cut, whether anyone
-has found a bug there yet or not.
+Each cut is a small BPF program at one of the kernel's own security checkpoints (LSM hooks): no kernel
+module, no reboot.
 
 - **Learned, not guessed.** It watches first and denies nothing. The policy it proposes comes from what
   the server did, and you review it.
