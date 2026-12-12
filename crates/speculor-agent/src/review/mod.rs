@@ -315,6 +315,7 @@ fn surface_of(op: &Operation) -> Option<SurfaceInfo> {
             op.module.as_deref().and_then(risk::module_surface)
         }
         Hook::FileIoctl => risk::surface("ldisc"),
+        Hook::IoUring => risk::surface("io_uring"),
         Hook::NetlinkSend => risk::surface("net_sched"),
         Hook::SocketSetsockopt if op.module.as_deref() == Some("tcp-ulp") => risk::surface("ktls"),
         Hook::SocketSetsockopt => risk::surface("xtables"),

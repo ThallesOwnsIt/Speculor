@@ -37,6 +37,9 @@ struct StateFile {
     sessions: Vec<SessionRecord>,
     /// `None`: some session could not check for existing user namespaces.
     existing_userns: Option<Vec<UsernsRecord>>,
+    /// `None`: some session could not check who held an io_uring, or an
+    /// earlier version recorded it.
+    uring_holders: Option<BTreeSet<String>>,
     events: u64,
     dropped: u64,
     observations: Vec<ObsRecord>,
@@ -90,6 +93,7 @@ pub struct Earlier {
     pub sessions: Vec<SessionRecord>,
     pub observations: Vec<Observation>,
     pub existing_userns: Option<Vec<ExistingUserns>>,
+    pub uring_holders: Option<BTreeSet<String>>,
     pub events: u64,
     pub dropped: u64,
 }
@@ -270,6 +274,7 @@ pub fn load(path: &Path) -> Result<Option<Earlier>, String> {
                 })
                 .collect()
         }),
+        uring_holders: file.uring_holders,
         events: file.events,
         dropped: file.dropped,
     }))
@@ -311,6 +316,7 @@ pub fn save(learner: &Learner, session: &Session) -> Result<String, String> {
                 })
                 .collect()
         }),
+        uring_holders: session.uring_holders.clone(),
         events: learner.events,
         dropped: session.dropped,
         observations: order
@@ -331,6 +337,22 @@ pub fn combine_userns(
         (None, now) => now,
         (Some(None), _) | (Some(Some(_)), None) => None,
         (Some(Some(e)), Some(n)) => Some(userns::merge(e.clone(), n)),
+    }
+}
+
+/// Programs holding an io_uring over every session, unknown as soon as one
+/// session could not check, as for user namespaces.
+pub fn combine_holders(
+    earlier: Option<&Option<BTreeSet<String>>>,
+    now: Option<BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    match (earlier, now) {
+        (None, now) => now,
+        (Some(None), _) | (Some(Some(_)), None) => None,
+        (Some(Some(e)), Some(mut n)) => {
+            n.extend(e.iter().cloned());
+            Some(n)
+        }
     }
 }
 
@@ -382,6 +404,7 @@ mod tests {
             unverified: vec![],
             dropped: 0,
             existing_userns: Some(vec![]),
+            uring_holders: Some(BTreeSet::new()),
             boot_id: boot.into(),
             history,
         }

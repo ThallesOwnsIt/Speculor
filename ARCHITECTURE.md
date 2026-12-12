@@ -76,6 +76,7 @@ Decision lines name surfaces, never CVEs.
 | `fs_context_parse_param` | Mounts set up from a user namespace: filesystems only the host can mount, cgroup v1, and overlay where it is not used |
 | `netlink_send` | Traffic control configuration (qdiscs, classes, filters, actions) on a network a user namespace owns |
 | `file_ioctl` | Turning a terminal into a network link by setting its line discipline (`TIOCSETD`: PPP, SLIP, HDLC and others); also on the 32-bit ioctl hook where the kernel has one |
+| `io_uring` | Creating an io_uring, except for the programs with an allow rule; before 6.15 it is refused at the ring's anonymous inode |
 
 The cuts inside user namespaces test the network the socket belongs to, not
 the caller, so a socket handed out of a namespace is still caught. Root inside
@@ -138,6 +139,11 @@ control, host-only mounts) stays on either way. The learned file opens with
 warnings: what the policy would break, and what a short learning window cannot
 see. With `--state`, learning accumulates across restarts and reboots; inside
 the service it never stops.
+
+Creating an io_uring is cut with an allow rule for each program seen creating
+one, unless a program held a ring when learning started or ended without being
+seen creating one: a service started before learning would break at its next
+restart. A ring already open keeps working.
 
 ## Module autoload: three authorizations
 

@@ -16,6 +16,7 @@ pub mod names;
 mod render;
 pub mod state;
 pub mod stop;
+pub mod uring;
 pub mod userns;
 
 pub use render::{text, toml};
@@ -69,6 +70,15 @@ impl Operation {
                 protocol: None,
                 module: Some(e.module.clone()),
                 in_userns: true,
+            };
+        }
+        if e.hook == Hook::IoUring {
+            return Self {
+                hook: e.hook,
+                family: None,
+                protocol: None,
+                module: None,
+                in_userns: false,
             };
         }
         if e.hook == Hook::FileIoctl {
@@ -157,6 +167,7 @@ impl Operation {
                 crate::policy::fs_name(t)
             ),
             (Hook::FileIoctl, _, _) => "file_ioctl TIOCSETD (a terminal's line discipline)".into(),
+            (Hook::IoUring, _, _) => "io_uring_setup (creating an io_uring)".into(),
             (Hook::NetlinkSend, _, _) => {
                 "netlink_send traffic control configuration on a network owned by a user namespace"
                     .into()
@@ -385,6 +396,11 @@ impl Learner {
         if e.kind != EventKind::Decision {
             return;
         }
+        // Another speculor proving the hook (`posture --verify`, a second
+        // process) is not a use of io_uring by this host.
+        if e.hook == Hook::IoUring && e.comm == "speculor" {
+            return;
+        }
         self.events += 1;
         if !self.cgroups.contains_key(&e.cgroup_id) && !self.cgroup_misses.contains(&e.cgroup_id) {
             self.cgroups = names::cgroup_tree();
@@ -553,6 +569,17 @@ impl Learner {
             .iter()
             .chain(self.obs.values())
             .any(|o| o.op.hook == Hook::UsernsCreate)
+    }
+
+    /// The programs seen creating an io_uring.
+    pub fn uring_creators(&self) -> BTreeSet<String> {
+        self.prior
+            .iter()
+            .chain(self.obs.values())
+            .filter(|o| o.op.hook == Hook::IoUring)
+            .filter_map(|o| o.exe_path.as_ref())
+            .map(|p| p.display().to_string())
+            .collect()
     }
 
     /// Programs that created user namespaces, most frequent first:
@@ -921,6 +948,9 @@ pub struct Session {
     /// session (created before it, or still running). `None`: could not be
     /// checked, so they may exist.
     pub existing_userns: Option<Vec<userns::ExistingUserns>>,
+    /// Programs that held an io_uring at the start or the end of a session.
+    /// `None`: some session could not check.
+    pub uring_holders: Option<BTreeSet<String>>,
     /// This boot (`/proc/sys/kernel/random/boot_id`).
     pub boot_id: String,
     /// Earlier sessions merged into this one (`learn --state`).
@@ -1018,6 +1048,7 @@ pub fn audit_everything(g: &Guard) -> Result<(), String> {
                 )
             }
             Hook::UsernsCreate => g.set_userns(Action::Audit),
+            Hook::IoUring => g.set_uring(Action::Audit),
             Hook::NetlinkSend => g.set_netsched(Action::Audit),
             Hook::FileIoctl => g.set_ldisc(Action::Audit),
             Hook::KernelModuleRequest => g.set_module_default(Action::Audit),
@@ -1040,6 +1071,8 @@ pub struct LearnSession {
     prior_dropped: u64,
     prior_existing: Option<Option<Vec<userns::ExistingUserns>>>,
     userns_at_start: Option<Vec<userns::ExistingUserns>>,
+    prior_holders: Option<Option<BTreeSet<String>>>,
+    holders_at_start: Option<BTreeSet<String>>,
     next_snapshot: Instant,
     last_snapshot: Option<SystemTime>,
 }
@@ -1067,6 +1100,8 @@ impl LearnSession {
         // Containers and sandboxes started before the session create no user
         // namespace while it runs; look for the ones they live in.
         let userns_at_start = userns::scan(Path::new("/proc"));
+        // Likewise for the rings services already hold.
+        let holders_at_start = uring::scan(Path::new("/proc"));
         let session = Session {
             boot_id: read_trimmed("/proc/sys/kernel/random/boot_id"),
             history: earlier
@@ -1084,15 +1119,19 @@ impl LearnSession {
                 earlier.as_ref().map(|e| &e.existing_userns),
                 userns_at_start.clone(),
             ),
+            uring_holders: state::combine_holders(
+                earlier.as_ref().map(|e| &e.uring_holders),
+                holders_at_start.clone(),
+            ),
         };
         let mut learner = Learner::new();
-        let (prior_dropped, prior_existing) = match earlier {
+        let (prior_dropped, prior_existing, prior_holders) = match earlier {
             Some(e) => {
                 learner.prior = e.observations;
                 learner.events = e.events;
-                (e.dropped, Some(e.existing_userns))
+                (e.dropped, Some(e.existing_userns), Some(e.uring_holders))
             }
-            None => (0, None),
+            None => (0, None, None),
         };
         Self {
             learner,
@@ -1102,6 +1141,8 @@ impl LearnSession {
             prior_dropped,
             prior_existing,
             userns_at_start,
+            prior_holders,
+            holders_at_start,
             next_snapshot: Instant::now() + SNAPSHOT_EVERY,
             last_snapshot: None,
         }
@@ -1182,6 +1223,15 @@ impl LearnSession {
         };
         self.session.existing_userns =
             state::combine_userns(self.prior_existing.as_ref(), this_session);
+        let holders = match (self.holders_at_start.take(), uring::scan(Path::new("/proc"))) {
+            (Some(mut a), Some(b)) => {
+                a.extend(b);
+                Some(a)
+            }
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        self.session.uring_holders = state::combine_holders(self.prior_holders.as_ref(), holders);
         self.learner.finish();
         self.save()?;
         Ok((self.learner, self.session))

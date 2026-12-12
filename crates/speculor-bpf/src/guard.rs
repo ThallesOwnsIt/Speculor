@@ -66,10 +66,13 @@ pub enum Hook {
     /// everyone. Also attached to the 32-bit ioctl hook where the kernel has
     /// one.
     FileIoctl,
+    /// Creating an io_uring (`io_uring_setup`), for everyone. Kernels before
+    /// 6.15 have no hook for it: the ring's anonymous inode is refused.
+    IoUring,
 }
 
 impl Hook {
-    pub const ALL: [Hook; 9] = [
+    pub const ALL: [Hook; 10] = [
         Hook::SocketCreate,
         Hook::UsernsCreate,
         Hook::KernelModuleRequest,
@@ -79,6 +82,7 @@ impl Hook {
         Hook::FsContextParseParam,
         Hook::NetlinkSend,
         Hook::FileIoctl,
+        Hook::IoUring,
     ];
 
     pub fn name(self) -> &'static str {
@@ -92,6 +96,7 @@ impl Hook {
             Hook::FsContextParseParam => "fs_context_parse_param",
             Hook::NetlinkSend => "netlink_send",
             Hook::FileIoctl => "file_ioctl",
+            Hook::IoUring => "io_uring",
         }
     }
 
@@ -106,6 +111,7 @@ impl Hook {
                 | Hook::FsContextParseParam
                 | Hook::NetlinkSend
                 | Hook::FileIoctl
+                | Hook::IoUring
         )
     }
 
@@ -120,6 +126,7 @@ impl Hook {
             Hook::FsContextParseParam => 7,
             Hook::NetlinkSend => 8,
             Hook::FileIoctl => 9,
+            Hook::IoUring => 10,
         }
     }
 
@@ -148,14 +155,27 @@ impl Hook {
             (Hook::NetlinkSend, Tier::T1b) => "security_netlink_send",
             (Hook::FileIoctl, Tier::T1) => "bpf_lsm_file_ioctl",
             (Hook::FileIoctl, Tier::T1b) => "security_file_ioctl",
+            (Hook::IoUring, Tier::T1) => "bpf_lsm_uring_allowed",
+            (Hook::IoUring, Tier::T1b) => "security_uring_allowed",
+        }
+    }
+
+    /// The function used where the kernel lacks [`Hook::attach_target`]:
+    /// before 6.15 an io_uring is refused at the anonymous inode made for it.
+    pub fn fallback_target(self, tier: Tier) -> Option<&'static str> {
+        match (self, tier) {
+            (Hook::IoUring, Tier::T1) => Some("bpf_lsm_inode_init_security_anon"),
+            (Hook::IoUring, Tier::T1b) => Some("security_inode_init_security_anon"),
+            _ => None,
         }
     }
 
     /// ELF section of the program, e.g. `lsm/socket_create`.
     pub fn section(self, tier: Tier) -> String {
+        let target = self.attach_target(tier);
         match tier {
-            Tier::T1 => format!("lsm/{}", self.name()),
-            Tier::T1b => format!("fmod_ret/{}", self.attach_target(Tier::T1b)),
+            Tier::T1 => format!("lsm/{}", target.strip_prefix("bpf_lsm_").unwrap_or(target)),
+            Tier::T1b => format!("fmod_ret/{target}"),
         }
     }
 }
@@ -555,6 +575,7 @@ impl GuardEvent {
                     | Hook::FsContextParseParam
                     | Hook::NetlinkSend
                     | Hook::FileIoctl
+                    | Hook::IoUring
             )
         {
             return None;
@@ -697,6 +718,9 @@ impl AllowRule {
             }
             Hook::FileIoctl if self.family.is_some() => {
                 return Err("file_ioctl rules take no address family".into());
+            }
+            Hook::IoUring if self.family.is_some() => {
+                return Err("io_uring rules take no address family".into());
             }
             Hook::SocketSetsockopt => {
                 if let Some(o) = &self.module
@@ -859,7 +883,7 @@ fn validate_plan(plan: &[(Hook, Tier)]) -> io::Result<()> {
 }
 
 /// The guard's BPF programs, by the names the kernel knows them under.
-const GUARD_PROGRAMS: [&str; 20] = [
+const GUARD_PROGRAMS: [&str; 24] = [
     "t1_socket_create",
     "t1b_socket_create",
     "t1_userns_create",
@@ -880,6 +904,10 @@ const GUARD_PROGRAMS: [&str; 20] = [
     "t1b_file_ioctl",
     "t1_file_ioctl_compat",
     "t1b_file_ioctl_compat",
+    "t1_uring_allowed",
+    "t1b_uring_allowed",
+    "t1_uring_file",
+    "t1b_uring_file",
 ];
 
 /// Whether a program the kernel lists is one of the guard's (the kernel
@@ -902,8 +930,61 @@ pub fn guard_programs_loaded() -> usize {
 
 /// Whether the kernel has the function `hook` attaches to at `tier`.
 pub fn hook_in_kernel(btf: &Btf<'_>, hook: Hook, tier: Tier) -> bool {
-    btf.type_by_name::<BtfType<'_>>(hook.attach_target(tier))
+    kernel_target(btf, hook, tier).is_some()
+}
+
+/// The function `hook` attaches to at `tier` on this kernel: the attach
+/// target or, where it is missing, the fallback.
+pub fn kernel_target(btf: &Btf<'_>, hook: Hook, tier: Tier) -> Option<&'static str> {
+    let target = hook.attach_target(tier);
+    if has_function(btf, target) {
+        return Some(target);
+    }
+    // Only io_uring has a fallback, and it fires only where the ring's inode
+    // goes through the LSMs.
+    hook.fallback_target(tier)
+        .filter(|f| kernel_at_least(URING_INODE_LABELLED) && has_function(btf, f))
+}
+
+/// io_uring has asked the LSMs to label its ring's anonymous inode since 5.16
+/// ("io_uring: convert io_uring to the secure anon inode interface"). Before,
+/// the fallback would attach and never fire.
+const URING_INODE_LABELLED: (u32, u32) = (5, 16);
+
+/// `(major, minor)` of a kernel release such as `6.8.0-1073-azure`.
+fn release_version(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.trim().split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether the running kernel is at least `version`. Assumed where its
+/// release cannot be read: the self-test still decides.
+fn kernel_at_least(version: (u32, u32)) -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .and_then(|r| release_version(&r))
+        .is_none_or(|k| k >= version)
+}
+
+fn has_function(btf: &Btf<'_>, name: &str) -> bool {
+    btf.type_by_name::<BtfType<'_>>(name)
         .is_some_and(|t| t.kind() == BtfKind::Func)
+}
+
+/// Whether `io_uring` attaches to the hook of 6.15 at `tier`; without it, to
+/// the fallback. Assumed where the kernel's BTF cannot be read.
+fn uring_allowed_in_kernel(tier: Tier) -> bool {
+    Btf::from_vmlinux()
+        .ok()
+        .is_none_or(|btf| has_function(&btf, Hook::IoUring.attach_target(tier)))
+}
+
+/// `kernel.io_uring_disabled` (6.6+) at 2: nobody can create an io_uring, and
+/// the kernel refuses before it asks any security hook.
+pub fn io_uring_closed_by_sysctl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled").is_ok_and(|s| s.trim() == "2")
 }
 
 /// The 32-bit ioctl hook `file_ioctl` also attaches to at `tier`.
@@ -973,6 +1054,7 @@ impl Guard {
             Box::leak(Box::new(MaybeUninit::uninit()));
         let mut open = GuardSkelBuilder::default().open(storage)?;
         let compat_tier;
+        let uring_by_file;
         {
             let p = &mut open.progs;
             let s = tier_of(Hook::SocketCreate);
@@ -1009,6 +1091,15 @@ impl Guard {
             p.t1b_file_ioctl_compat
                 .set_autoload(compat == Some(Tier::T1b));
             compat_tier = compat;
+            let u = tier_of(Hook::IoUring);
+            // Without the hook of 6.15, the ring's anonymous inode.
+            uring_by_file = u.is_some_and(|t| !uring_allowed_in_kernel(t));
+            let main = u.filter(|_| !uring_by_file);
+            let file = u.filter(|_| uring_by_file);
+            p.t1_uring_allowed.set_autoload(main == Some(Tier::T1));
+            p.t1b_uring_allowed.set_autoload(main == Some(Tier::T1b));
+            p.t1_uring_file.set_autoload(file == Some(Tier::T1));
+            p.t1b_uring_file.set_autoload(file == Some(Tier::T1b));
         }
         let skel = open.load()?;
 
@@ -1036,6 +1127,10 @@ impl Guard {
                 (Hook::NetlinkSend, Tier::T1b) => p.t1b_netlink_send.attach_trace(),
                 (Hook::FileIoctl, Tier::T1) => p.t1_file_ioctl.attach_lsm(),
                 (Hook::FileIoctl, Tier::T1b) => p.t1b_file_ioctl.attach_trace(),
+                (Hook::IoUring, Tier::T1) if uring_by_file => p.t1_uring_file.attach_lsm(),
+                (Hook::IoUring, Tier::T1) => p.t1_uring_allowed.attach_lsm(),
+                (Hook::IoUring, Tier::T1b) if uring_by_file => p.t1b_uring_file.attach_trace(),
+                (Hook::IoUring, Tier::T1b) => p.t1b_uring_allowed.attach_trace(),
             }?;
             links.push((hook, tier, link));
             // The same program on the 32-bit ioctl hook, or a 32-bit
@@ -1129,6 +1224,14 @@ impl Guard {
             .maps
             .socket_rules
             .update(&family.to_ne_bytes(), &[action as u8], MapFlags::ANY)
+    }
+
+    /// Creating an io_uring.
+    pub fn set_uring(&self, action: Action) -> libbpf_rs::Result<()> {
+        self.skel
+            .maps
+            .uring_rule
+            .update(&0u32.to_ne_bytes(), &[action as u8], MapFlags::ANY)
     }
 
     pub fn set_userns(&self, action: Action) -> libbpf_rs::Result<()> {
@@ -1599,6 +1702,7 @@ fn canary_trigger(hook: Hook) -> Result<(), String> {
             .map_err(|e| format!("cannot set IP_TTL on a UDP socket: {e}")),
         Hook::NetlinkSend => netlink_noop(),
         Hook::FileIoctl => tiocsetd_n_tty(),
+        Hook::IoUring => io_uring_setup_once(),
         Hook::KernelModuleRequest => fsopen_missing_filesystem(),
         Hook::KernelReadFile => finit_module_not_a_module(),
         Hook::BprmCheck => {
@@ -1798,6 +1902,28 @@ fn is_capable() -> bool {
                 .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
         })
         .is_some_and(|caps| caps & (1 << 16) != 0)
+}
+
+/// Creates an io_uring of one entry and closes it. A refusal the canary did
+/// not see came before the hook ran (the sysctl, an LSM earlier in the list):
+/// inconclusive, not silent.
+#[allow(unsafe_code)]
+fn io_uring_setup_once() -> Result<(), String> {
+    // `struct io_uring_params`, 120 bytes; all zero asks for the defaults.
+    let mut params = [0u64; 15];
+    // SAFETY: the kernel reads and writes within `params`, which has the size
+    // of the struct.
+    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr()) };
+    if fd >= 0 {
+        // SAFETY: fd is ours and closed once.
+        unsafe { libc::close(fd as libc::c_int) };
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if io_uring_closed_by_sysctl() {
+        return Err("kernel.io_uring_disabled = 2: no io_uring can be created".into());
+    }
+    Err(format!("io_uring_setup failed: {err}"))
 }
 
 /// Outcome of trying one hook at one tier.
@@ -2140,7 +2266,7 @@ mod tests {
     fn rejects_short_or_unknown_events() {
         assert_eq!(GuardEvent::parse(&[0u8; EVENT_SIZE - 1]), None);
         assert_eq!(GuardEvent::parse(&sample(9, 1, 1)), None);
-        assert_eq!(GuardEvent::parse(&sample(1, 10, 1)), None);
+        assert_eq!(GuardEvent::parse(&sample(1, 11, 1)), None);
         assert_eq!(GuardEvent::parse(&sample(1, 1, 9)), None);
     }
 
@@ -2175,6 +2301,16 @@ mod tests {
 
     #[test]
     fn attach_targets_and_sections() {
+        assert_eq!(Hook::IoUring.section(Tier::T1), "lsm/uring_allowed");
+        assert_eq!(
+            Hook::IoUring.fallback_target(Tier::T1b),
+            Some("security_inode_init_security_anon")
+        );
+        assert_eq!(Hook::SocketCreate.fallback_target(Tier::T1b), None);
+        // Every other hook's program section is named after the hook.
+        for hook in Hook::ALL.into_iter().filter(|h| *h != Hook::IoUring) {
+            assert_eq!(hook.section(Tier::T1), format!("lsm/{}", hook.name()));
+        }
         assert_eq!(
             Hook::UsernsCreate.attach_target(Tier::T1b),
             "security_create_user_ns"
@@ -2187,6 +2323,16 @@ mod tests {
             Hook::KernelModuleRequest.section(Tier::T1b),
             "fmod_ret/security_kernel_module_request"
         );
+    }
+
+    #[test]
+    fn reads_kernel_release_versions() {
+        assert_eq!(release_version("6.8.0-1073-azure\n"), Some((6, 8)));
+        assert_eq!(release_version("7.0.0-1020-azure"), Some((7, 0)));
+        assert_eq!(release_version("5.15.0-91-generic"), Some((5, 15)));
+        assert_eq!(release_version("6.1"), Some((6, 1)));
+        assert_eq!(release_version("6-rc1"), None);
+        assert_eq!(release_version(""), None);
     }
 
     #[test]

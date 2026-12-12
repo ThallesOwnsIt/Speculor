@@ -28,6 +28,7 @@
 //!                              # cut inside user namespaces
 //! socket_protocols = ["sctp", "dccp"]  # transports cut for everyone (IPv4, IPv6)
 //! tty_ldisc = true             # setting a terminal's line discipline (TIOCSETD)
+//! io_uring = true              # creating an io_uring (io_uring_setup)
 //! socket_options = ["tcp-ulp"] # cut for everyone: TCP upper-layer protocols,
 //!                              # kTLS above all
 //! module_autoload = true       # the module autoload request matrix
@@ -92,6 +93,8 @@ struct ShieldCutEntry {
     #[serde(default)]
     tty_ldisc: bool,
     #[serde(default)]
+    io_uring: bool,
+    #[serde(default)]
     blocked_modules: Vec<String>,
 }
 
@@ -110,6 +113,8 @@ struct CutEntry {
     socket_options: Vec<String>,
     #[serde(default)]
     tty_ldisc: bool,
+    #[serde(default)]
+    io_uring: bool,
     #[serde(default)]
     module_autoload: bool,
     #[serde(default)]
@@ -567,6 +572,9 @@ pub struct Cut {
     /// whatever discipline is asked for, since the kernel reads the number
     /// after the check.
     pub tty_ldisc: bool,
+    /// Creating an io_uring, denied to everyone. A ring already open keeps
+    /// working.
+    pub io_uring: bool,
     /// The request matrix for module autoload.
     pub module_autoload: bool,
     pub risky_modules: Vec<String>,
@@ -585,6 +593,7 @@ impl Cut {
             socket_protocols: Vec::new(),
             socket_options: Vec::new(),
             tty_ldisc: false,
+            io_uring: false,
             module_autoload: false,
             risky_modules: Vec::new(),
             blocked_modules: Vec::new(),
@@ -601,6 +610,7 @@ impl Cut {
             && self.socket_protocols.is_empty()
             && self.socket_options.is_empty()
             && !self.tty_ldisc
+            && !self.io_uring
             && !self.module_autoload
             && self.blocked_modules.is_empty()
             && !self.module_integrity
@@ -682,6 +692,7 @@ pub fn parse_shield_cut(table: toml::Table) -> Result<Cut, String> {
         socket_protocols: c.socket_protocols,
         socket_options: c.socket_options,
         tty_ldisc: c.tty_ldisc,
+        io_uring: c.io_uring,
         module_autoload: false,
         risky_modules: Vec::new(),
         blocked_modules: c.blocked_modules,
@@ -763,6 +774,7 @@ fn cut_from(c: CutEntry) -> Result<Cut, String> {
         socket_protocols,
         socket_options,
         tty_ldisc: c.tty_ldisc,
+        io_uring: c.io_uring,
         module_autoload: c.module_autoload,
         risky_modules: c.risky_modules,
         blocked_modules: c.blocked_modules,
@@ -964,7 +976,7 @@ pub fn render_cut(cut: &Cut) -> String {
         .collect();
     format!(
         "[cut]\nsocket_families = {families}\nuserns = {}\nuserns_inside = [{}]\n\
-         socket_protocols = [{}]\nsocket_options = [{}]\ntty_ldisc = {}\n\
+         socket_protocols = [{}]\nsocket_options = [{}]\ntty_ldisc = {}\nio_uring = {}\n\
          module_autoload = {}\nrisky_modules = [{}]\nblocked_modules = [{}]\n\
          module_integrity = {}\nexecutor = {}\n",
         cut.userns,
@@ -972,6 +984,7 @@ pub fn render_cut(cut: &Cut) -> String {
         list(&protocols),
         list(&options),
         cut.tty_ldisc,
+        cut.io_uring,
         cut.module_autoload,
         list(&cut.risky_modules),
         list(&cut.blocked_modules),
@@ -1374,6 +1387,7 @@ mod tests {
             ],
             socket_protocols: vec![SocketProtocol::Sctp, SocketProtocol::Dccp],
             tty_ldisc: true,
+            io_uring: true,
             socket_options: vec![SocketOption::TcpUlp],
             module_autoload: true,
             risky_modules: vec!["net-pf-38".into(), "crypto-*".into()],

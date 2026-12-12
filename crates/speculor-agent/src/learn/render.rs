@@ -265,6 +265,13 @@ pub fn learned_cut(learner: &Learner, session: &Session) -> Cut {
             Vec::new()
         },
         tty_ldisc: has(Hook::FileIoctl),
+        // Cut, with a rule for each program seen creating one, unless some
+        // program holds a ring it was never seen creating.
+        io_uring: has(Hook::IoUring)
+            && session
+                .uring_holders
+                .as_ref()
+                .is_some_and(|h| h.is_subset(&learner.uring_creators())),
         socket_options: if has(Hook::SocketSetsockopt) {
             SocketOption::ALL.to_vec()
         } else {
@@ -474,6 +481,20 @@ fn cut_section(
               # stays open; userns_inside cuts operations inside them instead.\n";
         s += &comment(&userns_users(learner, session, users));
     }
+    if cut.io_uring {
+        s += "#\n# io_uring = true: creating an io_uring is denied except to the programs with\n\
+              # a rule below. A ring already open keeps working until its process restarts.\n";
+    } else if !session.tiers.iter().any(|(h, _)| *h == Hook::IoUring) {
+        s += "#\n# io_uring cannot be cut on this kernel.\n";
+    } else if let Some(holders) = &session.uring_holders {
+        s += "#\n# io_uring = false: these programs hold a ring they were not seen creating, so\n\
+              # cutting creation could break them at their next restart:\n";
+        for program in holders.difference(&learner.uring_creators()).take(8) {
+            s += &format!("#   {program:?}\n");
+        }
+    } else {
+        s += "#\n# io_uring = false: who holds an io_uring could not be checked in some session.\n";
+    }
     if session
         .tiers
         .iter()
@@ -629,7 +650,11 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
             names.join(", ")
         );
     }
-    for hook in [Hook::UsernsCreate, Hook::KernelModuleRequest] {
+    for hook in [
+        Hook::UsernsCreate,
+        Hook::KernelModuleRequest,
+        Hook::IoUring,
+    ] {
         let loaded = session.tiers.iter().any(|(h, _)| *h == hook);
         let used = candidates.iter().any(|c| c.spec.hook == hook)
             || kernel.iter().any(|k| k.op.hook == hook);
@@ -671,6 +696,18 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
                 let _ = writeln!(s, "  {line}");
             }
         }
+    }
+    if session.tiers.iter().any(|(h, _)| *h == Hook::IoUring) {
+        let _ = writeln!(
+            s,
+            "io_uring: {}",
+            if cut.io_uring {
+                "the policy CUTS creating one (io_uring = true); each program seen creating one \
+                 gets a candidate rule."
+            } else {
+                "creating one stays OPEN (io_uring = false); the policy's [cut] section says why."
+            }
+        );
     }
     if !cut.userns_inside.is_empty() {
         let _ = writeln!(

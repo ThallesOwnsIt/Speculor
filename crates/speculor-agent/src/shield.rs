@@ -154,13 +154,14 @@ pub struct Hint {
 }
 
 /// The `[cut]` entries an allow hint can name.
-pub const HINT_CUTS: [&str; 6] = [
+pub const HINT_CUTS: [&str; 7] = [
     "socket_families",
     "userns",
     "userns_inside",
     "socket_options",
     "socket_protocols",
     "tty_ldisc",
+    "io_uring",
 ];
 
 /// Whether `cut` has something under `key`.
@@ -172,6 +173,7 @@ fn cut_has(cut: &Cut, key: &str) -> bool {
         "socket_options" => !cut.socket_options.is_empty(),
         "socket_protocols" => !cut.socket_protocols.is_empty(),
         "tty_ldisc" => cut.tty_ldisc,
+        "io_uring" => cut.io_uring,
         _ => false,
     }
 }
@@ -442,6 +444,7 @@ pub fn union(a: &Cut, b: &Cut) -> Cut {
         }
     }
     c.tty_ldisc |= b.tty_ldisc;
+    c.io_uring |= b.io_uring;
     for m in &b.blocked_modules {
         if !c.blocked_modules.contains(m) {
             c.blocked_modules.push(m.clone());
@@ -487,6 +490,7 @@ pub fn uses(cut: &Cut, op: &Operation) -> bool {
         }),
         Hook::BprmCheck => false,
         Hook::FileIoctl => cut.tty_ldisc,
+        Hook::IoUring => cut.io_uring,
     }
 }
 
@@ -546,6 +550,9 @@ pub fn hint_rules(
     }
     if cut.tty_ldisc {
         ops.push(("tty_ldisc", (Hook::FileIoctl, None, None, None)));
+    }
+    if cut.io_uring {
+        ops.push(("io_uring", (Hook::IoUring, None, None, None)));
     }
     if cut.userns_inside.contains(&UsernsOp::NetSched) {
         ops.push(("userns_inside", (Hook::NetlinkSend, None, None, None)));
@@ -728,6 +735,7 @@ pub fn covered_by(policy: &Cut, shield: &Cut) -> bool {
             .iter()
             .all(|o| policy.socket_options.contains(o))
         && (!shield.tty_ldisc || policy.tty_ldisc)
+        && (!shield.io_uring || policy.io_uring)
         && shield.socket_protocols.iter().all(|p| {
             policy.socket_protocols.contains(p) || p.pairs().iter().all(|(f, _)| fam.contains(f))
         })

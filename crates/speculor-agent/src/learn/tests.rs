@@ -156,6 +156,7 @@ fn candidates_file_enables_only_strong_rules() {
         unverified: vec![],
         dropped: 0,
         existing_userns: Some(vec![]),
+        uring_holders: Some(Default::default()),
         boot_id: String::new(),
         history: vec![],
     };
@@ -219,9 +220,21 @@ fn session(tiers: Vec<(Hook, Tier)>) -> Session {
         unverified: vec![],
         dropped: 0,
         existing_userns: Some(vec![]),
+        uring_holders: Some(Default::default()),
         boot_id: String::new(),
         history: vec![],
     }
+}
+
+#[test]
+fn io_uring_stays_open_while_a_ring_nobody_was_seen_creating_exists() {
+    let quiet = Learner::new();
+    let mut s = session(vec![(Hook::IoUring, Tier::T1b)]);
+    assert!(render::learned_cut(&quiet, &s).io_uring);
+    s.uring_holders = Some(["/usr/bin/db".to_string()].into());
+    assert!(!render::learned_cut(&quiet, &s).io_uring);
+    s.uring_holders = None;
+    assert!(!render::learned_cut(&quiet, &s).io_uring);
 }
 
 const ALL_TIERS: [(Hook, Tier); 8] = [

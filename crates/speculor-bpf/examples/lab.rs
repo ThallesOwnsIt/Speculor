@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use speculor_bpf::guard::{
-    AF_ALG, AF_ECONET, Action, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook, LoadPolicy,
-    REASON_BLOCKED, REASON_UNTRUSTED, SelfTest, Tier, hook_in_kernel, kernel_dev_to_user,
-    select_tiers,
+    AF_ALG, AF_ECONET, Action, AllowRule, CANARY_TIMEOUT, EventKind, Guard, GuardEvent, Hook,
+    LoadPolicy, REASON_BLOCKED, REASON_UNTRUSTED, SelfTest, Tier, hook_in_kernel,
+    kernel_dev_to_user, kernel_target, select_tiers,
 };
 
 const EPERM: i32 = 1;
@@ -179,6 +179,9 @@ fn run_forced(hook: Hook, tier: Tier, btf: Option<&libbpf_rs::btf::Btf<'_>>) -> 
         );
         return Outcome::NotInKernel;
     }
+    if let Some(target) = btf.and_then(|btf| kernel_target(btf, hook, tier)) {
+        println!("  attaches to {target}");
+    }
     let mut guard = match Guard::load(&[(hook, tier)]) {
         Ok(g) => {
             c.check("load and attach", true, "");
@@ -245,6 +248,7 @@ fn run_forced(hook: Hook, tier: Tier, btf: Option<&libbpf_rs::btf::Btf<'_>>) -> 
             "setting a terminal's line discipline refused",
             "scripts/vm-userns.sh runs it, with its allow rules",
         ),
+        Hook::IoUring => uring_checks(&mut guard, &mut c),
     }
     match guard.dropped() {
         Ok(0) => {}
@@ -350,6 +354,75 @@ fn userns_checks(guard: &mut Guard, c: &mut Checks) {
         unshare_user().is_ok(),
         "",
     );
+}
+
+fn uring_checks(guard: &mut Guard, c: &mut Checks) {
+    let _ = guard.set_uring(Action::Audit);
+    let allowed = io_uring();
+    let events = decisions(guard, Hook::IoUring);
+    c.check(
+        "audit: io_uring created and reported",
+        allowed.is_ok() && events.iter().any(|e| !e.denied),
+        match &allowed {
+            Err(e) => e.to_string(),
+            Ok(()) if events.is_empty() => "no decision event".into(),
+            Ok(()) => String::new(),
+        },
+    );
+
+    let _ = guard.set_uring(Action::Deny);
+    let denied = io_uring();
+    let events = decisions(guard, Hook::IoUring);
+    let refused = matches!(&denied, Err(e) if e.raw_os_error() == Some(EPERM));
+    c.check(
+        "deny: io_uring_setup refused with EPERM",
+        refused && events.iter().any(|e| e.denied),
+        match &denied {
+            Ok(()) => "a ring was created".into(),
+            Err(e) if !refused => e.to_string(),
+            Err(_) => String::new(),
+        },
+    );
+
+    let rule = AllowRule {
+        hook: Hook::IoUring,
+        family: None,
+        protocol: None,
+        module: None,
+        exe: None,
+        cgroup_id: None,
+        euid: Some(0),
+    };
+    let set = guard.set_allow_rules(&[rule]);
+    c.check(
+        "allow rule: the user it names creates a ring",
+        set.is_ok() && io_uring().is_ok(),
+        "",
+    );
+    let _ = guard.set_allow_rules(&[]);
+
+    let _ = guard.set_target_tgid(NOBODY_TGID);
+    c.check(
+        "scope: rule aimed at another process ignored",
+        io_uring().is_ok(),
+        "",
+    );
+}
+
+/// Creates an io_uring of one entry and closes it.
+#[allow(unsafe_code)]
+fn io_uring() -> std::io::Result<()> {
+    // `struct io_uring_params`, 120 bytes; all zero asks for the defaults.
+    let mut params = [0u64; 15];
+    // SAFETY: the kernel reads and writes within `params`, which has the size
+    // of the struct.
+    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr()) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is ours and closed once.
+    unsafe { libc::close(fd as libc::c_int) };
+    Ok(())
 }
 
 fn kmod_checks(guard: &mut Guard, c: &mut Checks, me: u32) {

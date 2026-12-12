@@ -620,6 +620,9 @@ fn shield_check(file: &Path) -> ExitCode {
         if c.tty_ldisc {
             v.push("setting terminal line disciplines".into());
         }
+        if c.io_uring {
+            v.push("creating an io_uring".into());
+        }
         if !c.blocked_modules.is_empty() {
             v.push(format!("module loads: {}", c.blocked_modules.join(", ")));
         }
@@ -1331,12 +1334,13 @@ fn policy_check(file: &Path) -> ExitCode {
             };
             header += &format!(
                 "cut: {} socket families, transports {transports}, userns creation {}, inside \
-                 user namespaces {inside}, socket options {options}, line disciplines {}, module \
-                 autoload {} ({} risky patterns), {} blocked modules, module integrity {}, \
-                 executor {}\n",
+                 user namespaces {inside}, socket options {options}, line disciplines {}, \
+                 io_uring {}, module autoload {} ({} risky patterns), {} blocked modules, module \
+                 integrity {}, executor {}\n",
                 c.socket_families.resolve().len(),
                 c.userns,
                 c.tty_ldisc,
+                c.io_uring,
                 c.module_autoload,
                 c.risky_modules.len(),
                 c.blocked_modules.len(),

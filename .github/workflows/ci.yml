@@ -24,11 +24,17 @@ jobs:
         run: rustup toolchain install
       - name: Format
         run: cargo fmt --all --check
+      # The steps below run even when one before them failed, so a single run
+      # reports formatting, lints, tests and the lab; any failure still fails
+      # the job.
       - name: Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --locked
       - name: Posture of the runner (real kernel, as root, verified live)
+        if: ${{ !cancelled() }}
         run: |
           cargo build --locked -p speculor-agent
           echo "--- modprobe rules shipped by the image (install/blacklist/alias)"
@@ -36,14 +42,48 @@ jobs:
           sudo ./target/debug/speculor posture --verify
           sudo ./target/debug/speculor posture --verify --json > posture-runner.json
       - name: BPF lab on the runner (real kernel, as root)
+        if: ${{ !cancelled() }}
         run: |
+          set -o pipefail
           cargo build --locked -p speculor-bpf --example lab
-          sudo ./target/debug/examples/lab
+          sudo ./target/debug/examples/lab | tee lab.log
+          # Kernel 6.15 and newer: the io_uring cut on its own hook.
+          grep -E '^  attaches to security_uring_allowed' lab.log
+          grep -E '^  io_uring +T1b +works' lab.log
       - name: Keep runner posture
         uses: actions/upload-artifact@v6
         with:
           name: posture-runner
           path: posture-runner.json
+
+  # A kernel older than 6.15 (6.8 on this image): the io_uring cut falls back
+  # to the ring's anonymous inode. The lab only; the rust job runs the rest.
+  lab-kernel-6-8:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install BPF build dependencies (clang from apt.llvm.org, as the release build)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libelf-dev zlib1g-dev pkg-config
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm.asc
+          gpg --show-keys --with-colons /tmp/llvm.asc | grep -q '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:' \
+            || { echo "apt.llvm.org key fingerprint mismatch"; exit 1; }
+          sudo install -m 0644 /tmp/llvm.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-23
+          sudo ln -sf /usr/bin/clang-23 /usr/local/bin/clang
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: BPF lab on the runner (real kernel, as root)
+        run: |
+          set -o pipefail
+          uname -r
+          cargo build --locked -p speculor-bpf --example lab
+          sudo ./target/debug/examples/lab | tee lab.log
+          grep -E '^  attaches to security_inode_init_security_anon' lab.log
+          grep -E '^  io_uring +T1b +works' lab.log
 
   deny:
     runs-on: ubuntu-24.04
