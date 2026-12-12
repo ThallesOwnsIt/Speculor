@@ -1,0 +1,39 @@
+name: bench
+
+# Cost of the guard's hooks in the published release, measured on a throwaway
+# runner: the same micro-benchmark without Speculor and with it enforcing.
+on:
+  push:
+    branches: [bench]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: v0.1.0
+      - name: Install BPF build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libelf-dev zlib1g-dev pkg-config
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: Build
+        run: |
+          cargo build --locked --release -p speculor-agent --bin speculor
+          cargo build --locked --release -p speculor-bpf --example bench
+      - name: Benchmark
+        run: |
+          for run in 1 2 3; do
+            echo "######## run $run"
+            sudo ./scripts/vm-bench.sh --in-guest | tee "run$run.log"
+          done
+          {
+            echo '```'
+            cat run1.log run2.log run3.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
