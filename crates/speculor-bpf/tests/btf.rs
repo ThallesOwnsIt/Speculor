@@ -2,7 +2,7 @@
 //! finds the functions its programs attach to.
 
 use libbpf_rs::btf::Btf;
-use speculor_bpf::guard::{Hook, Tier, hook_in_kernel};
+use speculor_bpf::guard::{Hook, Tier, hook_in_kernel, kernel_target};
 
 #[test]
 fn attach_targets_are_found_in_the_running_kernel() {
@@ -19,7 +19,7 @@ fn attach_targets_are_found_in_the_running_kernel() {
                 "{:<22} {:<4} {:<34} {}",
                 hook.name(),
                 tier.label(),
-                hook.attach_target(tier),
+                kernel_target(&btf, hook, tier).unwrap_or_else(|| hook.attach_target(tier)),
                 hook_in_kernel(&btf, hook, tier)
             );
         }

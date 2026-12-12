@@ -219,7 +219,7 @@ fn io_uring(cx: &Context<'_>) -> Finding {
         title: "io_uring available to all users",
         why: "io_uring is a large, fast-moving interface behind many recent kernel LPEs (most kernel reports to Google's VRP in 2022). Its operations also bypass syscall-based monitoring (the Curing rootkit).",
         mitigations: &[
-            "T2: deny io_uring_setup outside an allowlist (no argument inspection needed)",
+            "T1/T1b: deny creating an io_uring outside an allowlist (`io_uring = true`)",
             "T3: kernel.io_uring_disabled=2, or 1 plus kernel.io_uring_group (kernel 6.6+)",
         ],
     };

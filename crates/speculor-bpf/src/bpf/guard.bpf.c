@@ -12,6 +12,8 @@
  *   socket_create          address family, type, protocol (scalars); also the
  *                          operations cut inside user namespaces
  *   userns_create          creation of a user namespace (kernel 6.1+)
+ *   io_uring               creation of an io_uring: the hook of io_uring_setup
+ *                          (6.15+), or before it the ring's anonymous inode
  *   kernel_module_request  module autoload, by requested name; with the
  *                          matrix enabled, decided by origin
  *   kernel_read_file       module loads (READING_MODULE, _COMPRESSED): integrity gate and
@@ -97,6 +99,7 @@ enum guard_hook {
 	GH_FS_PARAM = 7,
 	GH_NETLINK_SEND = 8,
 	GH_FILE_IOCTL = 9,
+	GH_IO_URING = 10,
 };
 
 /* Origin classes of the request matrix, in events. */
@@ -554,7 +557,7 @@ struct {
  * agent last drained the map is only counted, not reported again (no event,
  * no path walk). The agent drains the map periodically, reporting the
  * counts and letting the next occurrence be reported in full. Verdicts never
- * depend on it. socket_create, userns_create, socket_setsockopt and
+ * depend on it. socket_create, userns_create, io_uring, socket_setsockopt and
  * fs_context_parse_param use it; module requests, module loads and
  * usermode-helper execs are rare and always reported. Layouts mirrored by
  * src/guard.rs (AggKey).
@@ -1682,6 +1685,116 @@ int BPF_PROG(t1b_userns_create, const struct cred *cred, int ret)
 	if (ret)
 		return ret;
 	return guard_userns(GT_T1B);
+}
+
+/* ---- io_uring ----------------------------------------------------------- */
+
+/* The action for creating an io_uring, for everyone. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u8);
+} uring_rule SEC(".maps");
+
+static __always_inline void uring_event(const struct caller *c, const struct identity *id, __u8 kind,
+					__u8 tier, __u8 action, __u8 allowed)
+{
+	struct guard_event *e = event_start(c, id, kind, GH_IO_URING, tier, action, allowed);
+
+	if (!e)
+		return;
+	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline int guard_uring(__u8 tier)
+{
+	union module_name none = {};
+	struct identity id = {};
+	struct caller c = {};
+	__u32 zero = 0;
+	__u8 *action;
+	__u8 allowed;
+
+	caller_load(&c);
+	if (caller_is(&c, c.canary_tgid)) {
+		identity_load(&id);
+		uring_event(&c, &id, GE_CANARY, tier, GA_NONE, 0);
+	}
+
+	action = bpf_map_lookup_elem(&uring_rule, &zero);
+	if (!action || *action == GA_NONE || !in_scope(&c))
+		return 0;
+
+	identity_load(&id);
+	allowed = allowlisted(GH_IO_URING, 0, 0, &none, &id);
+	if (!already_reported(GH_IO_URING, *action, allowed, 0, &id, 0, 0, 0, 0))
+		uring_event(&c, &id, GE_DECISION, tier, *action, allowed);
+	return verdict(*action == GA_DENY && !allowed);
+}
+
+/* Since 6.15 io_uring_setup asks the LSMs before it does anything. */
+SEC("lsm/uring_allowed")
+int BPF_PROG(t1_uring_allowed, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_uring(GT_T1);
+}
+
+SEC("fmod_ret/security_uring_allowed")
+int BPF_PROG(t1b_uring_allowed, int ret)
+{
+	if (ret)
+		return ret;
+	return guard_uring(GT_T1B);
+}
+
+/*
+ * Before 6.15 there is no such hook. The ring is still an anonymous inode of
+ * its own, named "[io_uring]", which the LSMs are asked to label: refusing
+ * that inode fails the setup, later than the hook above, once the ring's
+ * memory is set up. Loaded only where the hook above is missing.
+ */
+#define URING_NAME_LEN 10
+
+static __always_inline int is_uring_inode(const struct qstr *qname)
+{
+	const char *want = "[io_uring]";
+	char buf[URING_NAME_LEN + 1] = {};
+	int i;
+
+	if (BPF_CORE_READ(qname, len) != URING_NAME_LEN)
+		return 0;
+	bpf_probe_read_kernel_str(buf, sizeof(buf), BPF_CORE_READ(qname, name));
+#pragma clang loop unroll(full)
+	for (i = 0; i < URING_NAME_LEN; i++) {
+		if (buf[i] != want[i])
+			return 0;
+	}
+	return 1;
+}
+
+SEC("lsm/inode_init_security_anon")
+int BPF_PROG(t1_uring_file, struct inode *inode, const struct qstr *qname, const struct inode *context,
+	     int ret)
+{
+	if (ret)
+		return ret;
+	if (!is_uring_inode(qname))
+		return 0;
+	return guard_uring(GT_T1);
+}
+
+SEC("fmod_ret/security_inode_init_security_anon")
+int BPF_PROG(t1b_uring_file, struct inode *inode, const struct qstr *qname, const struct inode *context,
+	     int ret)
+{
+	if (ret)
+		return ret;
+	if (!is_uring_inode(qname))
+		return 0;
+	return guard_uring(GT_T1B);
 }
 
 /* ---- kernel_module_request ---------------------------------------------- */

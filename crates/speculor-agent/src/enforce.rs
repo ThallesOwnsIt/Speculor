@@ -163,6 +163,9 @@ fn needs(cut: &Cut) -> Vec<(Hook, &'static str)> {
     if cut.tty_ldisc {
         v.push((Hook::FileIoctl, "terminal line disciplines"));
     }
+    if cut.io_uring {
+        v.push((Hook::IoUring, "io_uring"));
+    }
     if cut.userns_inside.contains(&UsernsOp::NetSched) {
         v.push((
             Hook::NetlinkSend,
@@ -1423,6 +1426,7 @@ fn cut_covers(cut: &Cut, relaxed: bool, e: &GuardEvent) -> bool {
         }
         Hook::BprmCheck => e.reason & REASON_UNTRUSTED != 0 && cut.executor,
         Hook::FileIoctl => cut.tty_ldisc,
+        Hook::IoUring => cut.io_uring,
     }
 }
 
@@ -1545,7 +1549,16 @@ fn indent_rest(msg: &str) -> String {
 
 fn warn_unenforceable(cut: &Cut, working: &[Hook], log: &mut Log) {
     for (hook, what) in needs(cut) {
-        if !working.contains(&hook) {
+        if working.contains(&hook) {
+            continue;
+        }
+        if hook == Hook::IoUring && speculor_bpf::guard::io_uring_closed_by_sysctl() {
+            // The kernel refuses before any hook could: nothing to prove.
+            log.info(
+                "speculor: io_uring is already closed for everyone \
+                 (kernel.io_uring_disabled = 2); restart speculor if you reopen it",
+            );
+        } else {
             log.warning(&format!(
                 "warning: cannot enforce {what}: {} works at no tier on this kernel",
                 hook.name()
@@ -1726,6 +1739,8 @@ fn apply(
     }
     g.set_userns(stronger(strongest(&layers, |c| c.userns), watch(true)))
         .map_err(|e| err("user namespaces", &e))?;
+    g.set_uring(stronger(strongest(&layers, |c| c.io_uring), watch(true)))
+        .map_err(|e| err("io_uring", &e))?;
     // The operations learning watches inside user namespaces: the defaults
     // and overlay.
     let watched = learn::audited_inside();
@@ -2308,6 +2323,9 @@ fn decision(e: &GuardEvent, ksyms: &Ksyms, users: &HashMap<u32, String>) -> Deci
     if e.hook == Hook::UsernsCreate && !e.allowed {
         why.push("creating user namespaces is cut");
     }
+    if e.hook == Hook::IoUring && !e.allowed {
+        why.push("creating an io_uring is cut");
+    }
     if e.allowed {
         why.push("allow rule");
     } else if e.hook.takes_allow_rules() && e.kclass.is_none() && e.denied {
@@ -2385,6 +2403,16 @@ fn hint(e: &GuardEvent, ctl: &Control) -> Option<(String, String)> {
                  If this host relies on it, allow it (speculor learn proposes the rule) and \
                  reload with `{}`, or stop cutting creation now with `{}`.",
                 ctl.reload, ctl.relax
+            ),
+        )),
+        Hook::IoUring => Some((
+            format!("uring {prog}"),
+            format!(
+                "speculor: hint: {prog} tried to create an io_uring, which is cut.{} If this \
+                 host relies on it, allow the program (speculor learn proposes the rule) and \
+                 reload with `{}`, or set io_uring = false.",
+                surface_facts(crate::posture::risk::surface("io_uring")),
+                ctl.reload
             ),
         )),
         Hook::SocketCreate if e.reason & REASON_USERNS != 0 => Some((
@@ -2543,6 +2571,7 @@ mod tests {
             socket_protocols: vec![],
             socket_options: vec![],
             tty_ldisc: false,
+            io_uring: false,
             module_autoload: false,
             risky_modules: vec![],
             blocked_modules: vec!["algif_aead".into()],

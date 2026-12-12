@@ -78,6 +78,7 @@ As linhas de decisão nomeiam superfícies, nunca CVEs.
 | `fs_context_parse_param` | Montagens feitas de dentro de um user namespace: sistemas de arquivos que só o host monta, cgroup v1 e overlay onde não é usado |
 | `netlink_send` | Configuração de controle de tráfego (qdiscs, classes, filtros, ações) numa rede de um user namespace |
 | `file_ioctl` | Transformar um terminal num link de rede trocando a disciplina de linha dele (`TIOCSETD`: PPP, SLIP, HDLC e outras); também no hook de ioctl de 32 bits, onde o kernel tem um |
+| `io_uring` | Criar um io_uring, menos para os programas com regra de permissão; antes do 6.15, a recusa é no inode anônimo do anel |
 
 Os cortes dentro de user namespaces testam a rede a que o socket pertence,
 não quem chama. Assim, um socket entregue para fora do namespace continua
@@ -143,6 +144,12 @@ controle de tráfego, montagens só do host) fica ligado nos dois casos. O
 arquivo aprendido abre com avisos: o que a política quebraria e o que uma
 janela curta de aprendizado não consegue ver. Com `--state`, o aprendizado
 acumula entre reinícios e reboots; dentro do serviço, ele nunca para.
+
+Criar um io_uring é cortado, com uma regra de permissão para cada programa
+visto criando um. A exceção é quando algum programa tinha um anel aberto no
+começo ou no fim do aprendizado sem ter sido visto criando um: um serviço
+iniciado antes do aprendizado quebraria no próximo reinício. Um anel já aberto
+continua funcionando.
 
 ## Carga automática de módulos: três autorizações
 

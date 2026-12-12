@@ -698,7 +698,10 @@ mod tests {
         assert_eq!(surface(&r, "io_uring").reach, Reach::Closed);
         assert_eq!(surface(&r, "packet").reach, Reach::Userns);
         assert_eq!(surface(&r, "kvm").reach, Reach::Group("kvm".into()));
-        assert_eq!(surface(&r, "io_uring").cut, None);
+        assert_eq!(
+            surface(&r, "io_uring").cut.as_deref(),
+            Some("io_uring = true")
+        );
 
         // Ranked: every surface open to all before any other, most bugs first.
         let classes: Vec<u8> = r.surfaces.iter().map(|s| s.reach.class()).collect();

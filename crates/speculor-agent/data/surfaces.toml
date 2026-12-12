@@ -413,15 +413,19 @@ functions = ["tc_*", "tcf_*", "__tcf_*", "qdisc_*", "__qdisc_*", "dev_qdisc*", "
 functions_in = ["net"]
 note = "Configured over rtnetlink, which containers also use for addresses and routes: a cut needs the message type (netlink_send), not the socket."
 
-# --- Not cuttable yet --------------------------------------------------------
+# --- io_uring ----------------------------------------------------------------
 
 [[surface]]
 slug = "io_uring"
 title = "io_uring"
 reach = "anyone"
 gate = "kernel.io_uring"
-cut = ""
+used_by = "databases, proxies and runtimes doing asynchronous I/O"
+cut = "io_uring = true"
 subsystems = ["io-uring"]
+note = "The cut refuses creating one; a ring already open keeps working."
+
+# --- Not cuttable yet --------------------------------------------------------
 
 [[surface]]
 slug = "bpf_unprivileged"
