@@ -650,11 +650,7 @@ pub fn text(learner: &Learner, session: &Session, out: &Path) -> String {
             names.join(", ")
         );
     }
-    for hook in [
-        Hook::UsernsCreate,
-        Hook::KernelModuleRequest,
-        Hook::IoUring,
-    ] {
+    for hook in [Hook::UsernsCreate, Hook::KernelModuleRequest, Hook::IoUring] {
         let loaded = session.tiers.iter().any(|(h, _)| *h == hook);
         let used = candidates.iter().any(|c| c.spec.hook == hook)
             || kernel.iter().any(|k| k.op.hook == hook);

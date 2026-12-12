@@ -1223,7 +1223,10 @@ impl LearnSession {
         };
         self.session.existing_userns =
             state::combine_userns(self.prior_existing.as_ref(), this_session);
-        let holders = match (self.holders_at_start.take(), uring::scan(Path::new("/proc"))) {
+        let holders = match (
+            self.holders_at_start.take(),
+            uring::scan(Path::new("/proc")),
+        ) {
             (Some(mut a), Some(b)) => {
                 a.extend(b);
                 Some(a)
